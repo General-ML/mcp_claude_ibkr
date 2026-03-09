@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Spread-aware position summary. Groups by symbol, detects calendar spreads."""
+
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import connect, get_account, BLOCKED_ACCOUNTS
+
+ib = connect()
+try:
+    acct = get_account(ib)
+    positions = ib.positions()
+
+    if BLOCKED_ACCOUNTS:
+        positions = [p for p in positions if p.account not in BLOCKED_ACCOUNTS]
+
+    if not positions:
+        print("No positions found.")
+        sys.exit(0)
+
+    # Group by symbol
+    groups = {}
+    for p in positions:
+        groups.setdefault(p.contract.symbol, []).append(p)
+
+    # Get portfolio items for P&L
+    portfolio_map = {}
+    for item in ib.portfolio(acct):
+        portfolio_map[item.contract.conId] = item
+
+    total_pnl = 0.0
+
+    for symbol in sorted(groups.keys()):
+        pos_list = groups[symbol]
+        print(f"\n{'='*50}")
+        print(f"  {symbol}")
+        print(f"{'='*50}")
+
+        # Detect calendar spread
+        futures = [p for p in pos_list if p.contract.secType == "FUT"]
+        if len(futures) >= 2:
+            longs = [p for p in futures if p.position > 0]
+            shorts = [p for p in futures if p.position < 0]
+            if longs and shorts:
+                print("  📊 Calendar spread detected")
+
+        net_qty = 0
+        group_pnl = 0.0
+        has_pnl = False
+
+        for p in sorted(pos_list, key=lambda x: x.contract.lastTradeDateOrContractMonth or ""):
+            c = p.contract
+            expiry = c.lastTradeDateOrContractMonth or ""
+            sec_info = f"{c.secType}"
+            if expiry:
+                sec_info += f" {expiry}"
+            if c.secType == "OPT":
+                sec_info += f" {c.strike}{c.right}"
+
+            line = f"  {sec_info}: {p.position:+,.0f} @ avg {p.avgCost:,.2f}"
+
+            pf = portfolio_map.get(c.conId)
+            if pf:
+                has_pnl = True
+                line += f" | mkt {pf.marketPrice:,.2f} | P&L {pf.unrealizedPNL:+,.2f}"
+                group_pnl += pf.unrealizedPNL
+
+            print(line)
+            net_qty += p.position
+
+        print(f"  Net exposure: {net_qty:+,.0f}")
+        if has_pnl:
+            print(f"  Unrealized P&L: {group_pnl:+,.2f}")
+            total_pnl += group_pnl
+
+    print(f"\n{'='*50}")
+    print(f"  Total Unrealized P&L: ${total_pnl:+,.2f}")
+    print(f"{'='*50}")
+
+finally:
+    ib.disconnect()

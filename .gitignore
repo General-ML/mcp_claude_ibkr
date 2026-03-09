@@ -20,3 +20,4 @@ build/
 # Archives
 *.tar.gz
 *.zip
+venv/

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Get quotes for a calendar spread (front and back months + spread value)."""
+
+import sys, os, math, argparse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import connect, get_contract_by_expiry, CONTRACTS
+
+parser = argparse.ArgumentParser(description="Calendar Spread Quote")
+parser.add_argument("symbol", help="Futures symbol (e.g. CL, GC)")
+parser.add_argument("front", help="Front month expiry YYYYMM")
+parser.add_argument("back", help="Back month expiry YYYYMM")
+args = parser.parse_args()
+
+sym = args.symbol.upper()
+if sym not in CONTRACTS:
+    print(f"✗ Unknown symbol: {sym}. Available: {', '.join(sorted(CONTRACTS.keys()))}")
+    sys.exit(1)
+
+ib = connect()
+try:
+    front = get_contract_by_expiry(ib, sym, args.front)
+    back = get_contract_by_expiry(ib, sym, args.back)
+
+    ib.reqMktData(front, "", False, False)
+    ib.reqMktData(back, "", False, False)
+    ib.sleep(3)
+
+    ft = ib.ticker(front)
+    bt = ib.ticker(back)
+
+    def safe(val):
+        return val if val and not math.isnan(val) else None
+
+    def fmt(val):
+        return f"{val:.2f}" if val is not None else "N/A"
+
+    fb = safe(ft.bid)
+    fa = safe(ft.ask)
+    fl = safe(ft.last)
+    fm = ((fb + fa) / 2) if fb and fa else fl
+
+    bb = safe(bt.bid)
+    ba = safe(bt.ask)
+    bl = safe(bt.last)
+    bm = ((bb + ba) / 2) if bb and ba else bl
+
+    mult = CONTRACTS[sym]["multiplier"]
+
+    print(f"📈 Calendar Spread: {sym} {args.front} / {args.back}")
+    print(f"\n   Front ({args.front} — {front.localSymbol}):")
+    print(f"     Bid: {fmt(fb)}  Ask: {fmt(fa)}  Last: {fmt(fl)}  Mid: {fmt(fm)}")
+    print(f"\n   Back ({args.back} — {back.localSymbol}):")
+    print(f"     Bid: {fmt(bb)}  Ask: {fmt(ba)}  Last: {fmt(bl)}  Mid: {fmt(bm)}")
+
+    if fm is not None and bm is not None:
+        spread = fm - bm
+        spread_val = spread * mult
+        print(f"\n   Spread (front - back): {spread:+.2f}")
+        print(f"   Spread value per lot: ${spread_val:+,.2f} (×{mult} multiplier)")
+        print(f"\n   Backwardation" if spread > 0 else f"\n   Contango")
+    else:
+        print("\n   ⚠ Could not compute spread — missing price data")
+
+finally:
+    ib.disconnect()

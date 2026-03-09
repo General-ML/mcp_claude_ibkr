@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Check margin impact of a calendar spread without placing any order."""
+
+import sys, os, argparse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import connect, build_spread_contract, get_account, CONTRACTS, MarketOrder
+
+parser = argparse.ArgumentParser(description="Calendar Spread Margin Check")
+parser.add_argument("symbol", help="Futures symbol (e.g. CL, GC)")
+parser.add_argument("front", help="Front month expiry YYYYMM")
+parser.add_argument("back", help="Back month expiry YYYYMM")
+parser.add_argument("--action", default="BUY", choices=["BUY", "SELL"],
+                    help="BUY = long front/short back, SELL = reverse")
+parser.add_argument("--qty", type=int, default=1, help="Number of spread lots")
+args = parser.parse_args()
+
+ib = connect()
+try:
+    acct = get_account(ib)
+    spread, front, back = build_spread_contract(ib, args.symbol, args.front, args.back)
+
+    order = MarketOrder(args.action, args.qty)
+    order.account = acct
+
+    state = ib.whatIfOrder(spread, order)
+
+    if not state:
+        print(f"✗ No margin data returned for {args.symbol} spread")
+        sys.exit(1)
+
+    def fmt(val):
+        try:
+            v = float(val)
+            return f"${v:>12,.2f}"
+        except (ValueError, TypeError):
+            return f"{'N/A':>13}"
+
+    action_desc = "BUY (enter spread)" if args.action == "BUY" else "SELL (close/reverse)"
+
+    print(f"📊 Spread Margin Check: {args.action} {args.qty}× {args.symbol.upper()} {args.front}/{args.back}")
+    print(f"   Action: {action_desc}")
+    print(f"   Account: {acct}")
+    print()
+    print(f"   {'':18} {'Before':>13}  {'After':>13}  {'Change':>13}")
+    print(f"   {'─'*60}")
+    print(f"   {'Init Margin':18} {fmt(state.initMarginBefore)}  {fmt(state.initMarginAfter)}  {fmt(state.initMarginChange)}")
+    print(f"   {'Maint Margin':18} {fmt(state.maintMarginBefore)}  {fmt(state.maintMarginAfter)}  {fmt(state.maintMarginChange)}")
+    print(f"   {'Equity w/ Loan':18} {fmt(state.equityWithLoanBefore)}  {fmt(state.equityWithLoanAfter)}  {fmt(state.equityWithLoanChange)}")
+
+    try:
+        comm = float(state.commission)
+        if comm < 1e9:
+            print(f"\n   Commission est: ${comm:,.2f}")
+    except (ValueError, TypeError):
+        pass
+
+    if state.warningText:
+        print(f"\n   ⚠️ {state.warningText}")
+
+finally:
+    ib.disconnect()

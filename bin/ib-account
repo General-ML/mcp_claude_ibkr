@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Show account summary — NLV, cash, margin, buying power."""
+
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import connect, get_account, BLOCKED_ACCOUNTS
+
+ib = connect()
+try:
+    acct = get_account(ib)
+    all_accounts = ib.managedAccounts()
+
+    print(f"📊 Account: {acct}")
+    print(f"   All managed: {', '.join(all_accounts)}")
+    if BLOCKED_ACCOUNTS:
+        print(f"   Blocked: {', '.join(BLOCKED_ACCOUNTS)}")
+
+    summary = ib.accountSummary(acct)
+    if not summary:
+        print("⚠ No account summary returned")
+        sys.exit(1)
+
+    vals = {}
+    for item in summary:
+        vals[item.tag] = item.value
+
+    nlv = vals.get("NetLiquidation", "?")
+    cash = vals.get("TotalCashValue", "?")
+    buying = vals.get("BuyingPower", "?")
+    init_margin = vals.get("InitMarginReq", vals.get("FullInitMarginReq", "?"))
+    maint_margin = vals.get("MaintMarginReq", vals.get("FullMaintMarginReq", "?"))
+    avail = vals.get("AvailableFunds", "?")
+
+    print(f"\n   Net Liquidation:  ${float(nlv):,.2f}" if nlv != "?" else "   Net Liquidation:  ?")
+    print(f"   Total Cash:       ${float(cash):,.2f}" if cash != "?" else "   Total Cash:       ?")
+    print(f"   Available Funds:  ${float(avail):,.2f}" if avail != "?" else "   Available Funds:  ?")
+    print(f"   Buying Power:     ${float(buying):,.2f}" if buying != "?" else "   Buying Power:     ?")
+    print(f"   Init Margin Req:  ${float(init_margin):,.2f}" if init_margin != "?" else "   Init Margin Req:  ?")
+    print(f"   Maint Margin Req: ${float(maint_margin):,.2f}" if maint_margin != "?" else "   Maint Margin Req: ?")
+finally:
+    ib.disconnect()

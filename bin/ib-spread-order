@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Place a calendar spread (BAG) order. Requires --confirm for live execution."""
+
+import sys, os, argparse, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import (
+    connect, build_spread_contract, get_account, audit,
+    CONTRACTS, MarketOrder, LimitOrder
+)
+
+parser = argparse.ArgumentParser(description="Calendar Spread Order")
+parser.add_argument("action", choices=["BUY", "SELL"],
+                    help="BUY = long front/short back, SELL = reverse")
+parser.add_argument("symbol", help="Futures symbol (e.g. CL, GC)")
+parser.add_argument("front", help="Front month expiry YYYYMM")
+parser.add_argument("back", help="Back month expiry YYYYMM")
+parser.add_argument("--qty", type=int, default=1, help="Number of spread lots")
+parser.add_argument("--limit", type=float, default=None,
+                    help="Limit price (spread = front - back). Omit for market order.")
+parser.add_argument("--gtc", action="store_true", help="Good-til-cancelled (default: DAY)")
+parser.add_argument("--confirm", action="store_true",
+                    help="REQUIRED for live execution. Without it, order is dry-run only.")
+args = parser.parse_args()
+
+sym = args.symbol.upper()
+if sym not in CONTRACTS:
+    print(f"✗ Unknown symbol: {sym}")
+    sys.exit(1)
+
+ib = connect()
+try:
+    acct = get_account(ib)
+    spread, front, back = build_spread_contract(ib, sym, args.front, args.back)
+
+    # Build order
+    if args.limit is not None:
+        order = LimitOrder(args.action, args.qty, args.limit)
+        order_desc = f"LIMIT @ {args.limit}"
+    else:
+        order = MarketOrder(args.action, args.qty)
+        order_desc = "MARKET"
+
+    tif = "GTC" if args.gtc else "DAY"
+    order.tif = tif
+    order.account = acct
+    order.transmit = True
+
+    # Describe the spread
+    if args.action == "BUY":
+        leg_desc = f"BUY {args.front} / SELL {args.back} (enter long calendar spread)"
+    else:
+        leg_desc = f"SELL {args.front} / BUY {args.back} (close/reverse calendar spread)"
+
+    print(f"📋 Calendar Spread Order")
+    print(f"   Symbol:  {sym}")
+    print(f"   Spread:  {args.front} / {args.back}")
+    print(f"   Action:  {leg_desc}")
+    print(f"   Qty:     {args.qty} lots")
+    print(f"   Type:    {order_desc}")
+    print(f"   TIF:     {tif}")
+    print(f"   Account: {acct}")
+    print(f"   Front conId: {front.conId} | Back conId: {back.conId}")
+
+    if not args.confirm:
+        print(f"\n⚠️  DRY RUN — order NOT submitted. Add --confirm to execute.")
+        audit(f"DRY-RUN: {args.action} {args.qty}× {sym} spread {args.front}/{args.back} {order_desc} {tif}")
+        sys.exit(0)
+
+    # Execute
+    print(f"\n🔥 SUBMITTING ORDER...")
+    audit(f"SUBMIT: {args.action} {args.qty}× {sym} spread {args.front}/{args.back} {order_desc} {tif} acct={acct}")
+
+    trade = ib.placeOrder(spread, order)
+
+    # Wait for fill (up to 30s)
+    for i in range(30):
+        ib.sleep(1)
+        status = trade.orderStatus.status
+        if status == "Filled":
+            avg = trade.orderStatus.avgFillPrice
+            print(f"✅ FILLED: {args.qty} lots @ spread price {avg}")
+            audit(f"FILLED: {args.action} {args.qty}× {sym} spread @ {avg}")
+            break
+        elif status in ("Cancelled", "Inactive"):
+            errors = [e.message for e in trade.log if e.message]
+            err_str = "; ".join(errors) if errors else "Unknown reason"
+            print(f"❌ {status}: {err_str}")
+            audit(f"{status}: {args.action} {args.qty}× {sym} spread — {err_str}")
+            break
+    else:
+        status = trade.orderStatus.status
+        filled = trade.orderStatus.filled
+        print(f"⏳ Order working — Status: {status}, Filled: {filled}/{args.qty}")
+        print(f"   OrderId: {trade.order.orderId}")
+        audit(f"WORKING: {args.action} {args.qty}× {sym} spread orderId={trade.order.orderId}")
+
+finally:
+    ib.disconnect()

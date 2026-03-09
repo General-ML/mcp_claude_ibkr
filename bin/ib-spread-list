@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""List available expiries for a futures symbol — helps pick front/back months for spreads."""
+
+import sys, os, argparse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import connect, CONTRACTS
+from ib_connect import Future
+
+parser = argparse.ArgumentParser(description="List futures expiries for spread selection")
+parser.add_argument("symbol", help="Futures symbol (e.g. CL, GC)")
+args = parser.parse_args()
+
+sym = args.symbol.upper()
+if sym not in CONTRACTS:
+    print(f"✗ Unknown symbol: {sym}. Available: {', '.join(sorted(CONTRACTS.keys()))}")
+    sys.exit(1)
+
+spec = CONTRACTS[sym]
+ib = connect()
+try:
+    contract = Future(symbol=sym, exchange=spec["exchange"])
+    details = ib.reqContractDetails(contract)
+
+    if not details:
+        print(f"✗ No contracts found for {sym}")
+        sys.exit(1)
+
+    details.sort(key=lambda d: d.contract.lastTradeDateOrContractMonth)
+
+    print(f"📅 Available expiries for {sym} ({spec['desc']}):")
+    print(f"   Exchange: {spec['exchange']} | Multiplier: {spec['multiplier']}")
+    print()
+
+    for i, d in enumerate(details):
+        c = d.contract
+        expiry = c.lastTradeDateOrContractMonth
+        local = c.localSymbol
+        marker = " ← front month" if i == 0 else ""
+        print(f"  {expiry}  {local:15} conId={c.conId}{marker}")
+
+    if len(details) >= 2:
+        f = details[0].contract.lastTradeDateOrContractMonth
+        b = details[1].contract.lastTradeDateOrContractMonth
+        print(f"\n💡 Nearest spread: {f} / {b}")
+        print(f"   Quote: ib-spread-quote {sym} {f} {b}")
+        print(f"   Margin: ib-spread-margin {sym} {f} {b}")
+
+finally:
+    ib.disconnect()

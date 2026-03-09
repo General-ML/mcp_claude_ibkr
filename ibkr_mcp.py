@@ -12,8 +12,10 @@ Connection: Local TWS on 127.0.0.1:7496 (live) or 7497 (paper)
 """
 
 import json
-import hashlib
+import secrets
+import math
 import time
+import logging
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -28,6 +30,8 @@ from ib_insync import (
     MarketOrder, LimitOrder, StopOrder, StopLimitOrder,
     ExecutionFilter, ScannerSubscription, TagValue, util
 )
+
+logger = logging.getLogger("ibkr_mcp")
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
@@ -155,9 +159,8 @@ def _contract_from_params(
 
 
 def _generate_confirmation_token(order_details: dict) -> str:
-    """Generate a unique token for order confirmation."""
-    payload = json.dumps(order_details, sort_keys=True) + str(time.time())
-    return hashlib.sha256(payload.encode()).hexdigest()[:12]
+    """Generate a cryptographically random token for order confirmation."""
+    return secrets.token_hex(16)
 
 
 def _cleanup_expired_pending():
@@ -175,6 +178,61 @@ def _format_account_value(tag: str, value: str, currency: str) -> str:
         return f"{tag}: {_format_currency(num, currency)}"
     except (ValueError, TypeError):
         return f"{tag}: {value} {currency}"
+
+
+def _safe_float(val, default: str = "N/A", fmt: str = ",.2f") -> str:
+    """Safely format a float value, handling NaN, None, and invalid values."""
+    if val is None:
+        return default
+    try:
+        if math.isnan(val):
+            return default
+        return f"{val:{fmt}}"
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val, default: str = "N/A") -> str:
+    """Safely format an integer value, handling NaN and None."""
+    if val is None:
+        return default
+    try:
+        if math.isnan(val):
+            return default
+        return f"{val:,.0f}"
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_margin_value(val) -> str:
+    """Format a margin/monetary value from IB what-if responses."""
+    try:
+        v = float(val)
+        return f"{v:,.2f}"
+    except (ValueError, TypeError):
+        return str(val) if val else "N/A"
+
+
+def _format_contract_display(contract) -> str:
+    """Format a contract for human-readable display."""
+    info = contract.symbol
+    if contract.secType == "OPT":
+        info += f" {contract.lastTradeDateOrContractMonth} {contract.strike}{contract.right}"
+    elif contract.secType == "FUT":
+        info += f" {contract.lastTradeDateOrContractMonth}"
+    return info
+
+
+def _safe_greek(val) -> str:
+    """Format a Greek value, handling None and NaN correctly."""
+    if val is None:
+        return None
+    try:
+        if math.isnan(val):
+            return None
+        return f"{val:.4f}"
+    except (TypeError, ValueError):
+        return None
 
 
 # ─── Input Models ─────────────────────────────────────────────────────────────
@@ -288,8 +346,8 @@ class SubmitOrderInput(BaseModel):
         ...,
         description="The confirmation token received from ib_prepare_order. "
                     "Present this to the user and only submit after explicit confirmation.",
-        min_length=12,
-        max_length=12,
+        min_length=1,
+        max_length=64,
     )
 
 
@@ -453,7 +511,6 @@ async def ib_account_summary(params: AccountSummaryInput) -> str:
     """
     try:
         ib = await _get_ib()
-        await asyncio.sleep(1)
 
         # accountValues() reads auto-populated cache (no event loop conflict)
         summary = ib.accountValues()
@@ -492,6 +549,7 @@ async def ib_account_summary(params: AccountSummaryInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting account summary")
         return f"Error getting account summary: {e}"
 
 
@@ -554,11 +612,7 @@ async def ib_positions(params: PositionsInput) -> str:
 
         for p in sorted(positions, key=lambda x: x.contract.symbol):
             c = p.contract
-            symbol_info = c.symbol
-            if c.secType == "OPT":
-                symbol_info += f" {c.lastTradeDateOrContractMonth} {c.strike}{c.right}"
-            elif c.secType == "FUT":
-                symbol_info += f" {c.lastTradeDateOrContractMonth}"
+            symbol_info = _format_contract_display(c)
 
             lines.append(f"## {symbol_info} ({c.secType})")
             lines.append(f"Position: {p.position:,.0f} | Avg cost: {_format_currency(p.avgCost, c.currency)}")
@@ -592,6 +646,7 @@ async def ib_positions(params: PositionsInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting positions")
         return f"Error getting positions: {e}"
 
 
@@ -621,12 +676,20 @@ async def ib_pnl(params: PnLInput) -> str:
         if not accounts:
             return "No managed accounts found."
 
-        account = accounts[0]
+        # Use default account resolution (respects blocked accounts)
+        account = _get_account()
+        if not account:
+            account = accounts[0]
         pnl = ib.reqPnL(account, "")
         await asyncio.sleep(1)
 
-        def _fmt(val: float) -> str:
-            if val != val or val is None:  # NaN check
+        def _fmt(val) -> str:
+            if val is None:
+                return "N/A"
+            try:
+                if math.isnan(val):
+                    return "N/A"
+            except TypeError:
                 return "N/A"
             return f"{val:+,.2f} USD"
 
@@ -642,6 +705,7 @@ async def ib_pnl(params: PnLInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting P&L")
         return f"Error getting P&L: {e}"
     finally:
         if pnl is not None:
@@ -741,6 +805,7 @@ async def ib_fundamental_data(params: FundamentalDataInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting fundamental data for %s", params.symbol)
         return f"Error getting fundamental data for {params.symbol}: {e}"
     finally:
         if ticker is not None:
@@ -796,13 +861,7 @@ async def ib_margin_impact(params: MarginImpactInput) -> str:
         if not state:
             return f"No margin data returned for {params.symbol}. Check contract and permissions."
 
-        def _m(val) -> str:
-            """Format margin value."""
-            try:
-                v = float(val)
-                return f"{v:,.2f}"
-            except (ValueError, TypeError):
-                return str(val) if val else "N/A"
+        _m = _format_margin_value
 
         # Build display name with option details
         symbol_display = params.symbol
@@ -843,6 +902,7 @@ async def ib_margin_impact(params: MarginImpactInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting margin impact for %s", params.symbol)
         return f"Error getting margin impact for {params.symbol}: {e}"
 
 
@@ -890,14 +950,22 @@ async def ib_market_data(params: MarketDataInput) -> str:
 
         def _tv(val) -> str:
             """Format tick value — handle NaN and IB's -1.0 sentinel."""
-            if val != val:  # NaN check
+            if val is None:
                 return "N/A"
-            if val is None or val <= 0:
+            try:
+                if math.isnan(val) or val <= 0:
+                    return "N/A"
+            except TypeError:
                 return "N/A"
             return f"{val:,.2f}"
 
         def _tv_int(val) -> str:
-            if val != val or val is None or val < 0:
+            if val is None:
+                return "N/A"
+            try:
+                if math.isnan(val) or val < 0:
+                    return "N/A"
+            except TypeError:
                 return "N/A"
             return f"{val:,.0f}"
 
@@ -923,21 +991,23 @@ async def ib_market_data(params: MarketDataInput) -> str:
         if params.sec_type == "OPT":
             greeks = ticker.modelGreeks or ticker.lastGreeks
             if greeks:
-                lines.extend([
-                    "",
-                    "## Greeks",
-                    f"IV: {greeks.impliedVol:.4f}" if greeks.impliedVol and greeks.impliedVol == greeks.impliedVol else "IV: N/A",
-                    f"Delta: {greeks.delta:.4f}" if greeks.delta and greeks.delta == greeks.delta else "Delta: N/A",
-                    f"Gamma: {greeks.gamma:.4f}" if greeks.gamma and greeks.gamma == greeks.gamma else "Gamma: N/A",
-                    f"Theta: {greeks.theta:.4f}" if greeks.theta and greeks.theta == greeks.theta else "Theta: N/A",
-                    f"Vega: {greeks.vega:.4f}" if greeks.vega and greeks.vega == greeks.vega else "Vega: N/A",
-                ])
+                lines.extend(["", "## Greeks"])
+                for label, val in [
+                    ("IV", greeks.impliedVol),
+                    ("Delta", greeks.delta),
+                    ("Gamma", greeks.gamma),
+                    ("Theta", greeks.theta),
+                    ("Vega", greeks.vega),
+                ]:
+                    formatted = _safe_greek(val)
+                    lines.append(f"{label}: {formatted}" if formatted else f"{label}: N/A")
             else:
                 lines.extend(["", "Greeks: not available (market may be closed)"])
 
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting market data for %s", params.symbol)
         return f"Error getting market data for {params.symbol}: {e}"
 
 
@@ -992,9 +1062,9 @@ async def ib_historical_data(params: HistoricalDataInput) -> str:
                 "high": bar.high,
                 "low": bar.low,
                 "close": bar.close,
-                "volume": int(bar.volume) if bar.volume == bar.volume else 0,
-                "average": bar.average if hasattr(bar, "average") and bar.average == bar.average else None,
-                "barCount": bar.barCount if hasattr(bar, "barCount") and bar.barCount == bar.barCount else None,
+                "volume": int(bar.volume) if bar.volume is not None and not math.isnan(bar.volume) else 0,
+                "average": bar.average if hasattr(bar, "average") and bar.average is not None and not math.isnan(bar.average) else None,
+                "barCount": bar.barCount if hasattr(bar, "barCount") and bar.barCount is not None and not math.isnan(bar.barCount) else None,
             })
 
         summary = {
@@ -1009,6 +1079,7 @@ async def ib_historical_data(params: HistoricalDataInput) -> str:
         return json.dumps(summary, indent=2, default=str)
 
     except Exception as e:
+        logger.exception("Error getting historical data for %s", params.symbol)
         return f"Error getting historical data for {params.symbol}: {e}"
 
 
@@ -1094,16 +1165,17 @@ async def ib_scanner(params: ScannerInput) -> str:
                 close = t.close
                 last = t.last
                 # Compute % change from previous close
-                if (close and close == close and close > 0
-                        and last and last == last and last > 0):
+                close_valid = close is not None and not math.isnan(close) and close > 0
+                last_valid = last is not None and not math.isnan(last) and last > 0
+                if close_valid and last_valid:
                     pct = (last - close) / close * 100
                     close_str = f"{last:,.2f}"
                     pct_str = f"{pct:+.2f}%"
                 else:
-                    close_str = f"{close:,.2f}" if close and close == close else "N/A"
+                    close_str = f"{close:,.2f}" if close_valid else "N/A"
                     pct_str = "N/A"
                 vol = t.volume
-                vol_str = f"{vol:,.0f}" if vol and vol == vol and vol >= 0 else "N/A"
+                vol_str = f"{vol:,.0f}" if vol is not None and not math.isnan(vol) and vol >= 0 else "N/A"
             else:
                 close_str = "N/A"
                 pct_str = "N/A"
@@ -1117,6 +1189,7 @@ async def ib_scanner(params: ScannerInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error running scanner '%s'", params.scan_code)
         return f"Error running scanner '{params.scan_code}': {e}"
 
 
@@ -1179,6 +1252,7 @@ async def ib_contract_details(params: ContractDetailsInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting contract details")
         return f"Error getting contract details: {e}"
 
 
@@ -1231,6 +1305,7 @@ async def ib_option_chains(params: OptionChainInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting option chains")
         return f"Error getting option chains: {e}"
 
 
@@ -1260,7 +1335,6 @@ async def ib_open_orders(params: OpenOrdersInput) -> str:
     """
     try:
         ib = await _get_ib()
-        await asyncio.sleep(0.5)
 
         trades = ib.openTrades()
         if not trades:
@@ -1280,9 +1354,7 @@ async def ib_open_orders(params: OpenOrdersInput) -> str:
             o = t.order
             s = t.orderStatus
 
-            symbol_info = c.symbol
-            if c.secType == "OPT":
-                symbol_info += f" {c.lastTradeDateOrContractMonth} {c.strike}{c.right}"
+            symbol_info = _format_contract_display(c)
 
             lines.append(f"## Order #{o.orderId}: {o.action} {o.totalQuantity} {symbol_info}")
             lines.append(f"Type: {o.orderType} | TIF: {o.tif}")
@@ -1298,6 +1370,7 @@ async def ib_open_orders(params: OpenOrdersInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting open orders")
         return f"Error getting open orders: {e}"
 
 
@@ -1402,6 +1475,7 @@ async def ib_prepare_order(params: PrepareOrderInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error preparing order")
         return f"Error preparing order: {e}"
 
 
@@ -1483,6 +1557,7 @@ async def ib_submit_order(params: SubmitOrderInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error submitting order")
         return f"Error submitting order: {e}"
 
 
@@ -1531,6 +1606,7 @@ async def ib_cancel_order(params: CancelOrderInput) -> str:
         )
 
     except Exception as e:
+        logger.exception("Error cancelling order")
         return f"Error cancelling order: {e}"
 
 
@@ -1585,7 +1661,20 @@ async def ib_executions(params: ExecutionsInput) -> str:
         # but fills() returns full cache — re-filter if since_days was specified)
         if params.since_days > 0:
             since = datetime.now(timezone.utc) - timedelta(days=params.since_days)
-            fills = [f for f in fills if f.execution.time >= since]
+            filtered = []
+            for f in fills:
+                exec_time = f.execution.time
+                # IB may return time as string or datetime — normalize
+                if isinstance(exec_time, str):
+                    try:
+                        exec_time = datetime.fromisoformat(exec_time)
+                    except ValueError:
+                        continue
+                if not exec_time.tzinfo:
+                    exec_time = exec_time.replace(tzinfo=timezone.utc)
+                if exec_time >= since:
+                    filtered.append(f)
+            fills = filtered
 
         # Apply client ID filter
         if params.client_id_filter is not None:
@@ -1609,9 +1698,7 @@ async def ib_executions(params: ExecutionsInput) -> str:
             e = fill.execution
             comm = fill.commissionReport
 
-            symbol_info = c.symbol
-            if c.secType == "OPT":
-                symbol_info += f" {c.lastTradeDateOrContractMonth} {c.strike}{c.right}"
+            symbol_info = _format_contract_display(c)
 
             lines.append(f"## {e.side} {e.shares:,.0f} x {symbol_info}")
             lines.append(f"Price: {e.price} | Time: {e.time}")
@@ -1630,6 +1717,7 @@ async def ib_executions(params: ExecutionsInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting executions")
         return f"Error getting executions: {e}"
 
 
@@ -1671,6 +1759,7 @@ async def ib_managed_accounts() -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error listing accounts")
         return f"Error listing accounts: {e}"
 
 
@@ -1697,8 +1786,8 @@ class SubmitSpreadOrderInput(BaseModel):
     confirmation_token: str = Field(
         ...,
         description="Confirmation token from ib_prepare_spread_order",
-        min_length=12,
-        max_length=12,
+        min_length=1,
+        max_length=64,
     )
 
 
@@ -1880,6 +1969,7 @@ async def ib_prepare_spread_order(params: PrepareSpreadOrderInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error preparing spread order")
         return f"Error preparing spread order: {e}"
 
 
@@ -1959,6 +2049,19 @@ async def ib_submit_spread_order(params: SubmitSpreadOrderInput) -> str:
 
         status = trade.orderStatus
 
+        if not filled and status.status not in ("Cancelled", "Inactive", "Filled"):
+            lines = [
+                "# ⏳ Calendar Spread Order Working",
+                "",
+                f"**Order ID:** {trade.order.orderId}",
+                f"**Symbol:** {details['symbol']} {details['front_expiry']}/{details['back_expiry']}",
+                f"**Action:** {details['action']} {details['quantity']} lots",
+                f"**Status:** {status.status}",
+                "",
+                "*Order did not fill within 30 seconds. Check ib_open_orders for updates.*",
+            ]
+            return "\n".join(lines)
+
         lines = [
             "# ✅ Calendar Spread Order Submitted",
             "",
@@ -1971,12 +2074,10 @@ async def ib_submit_spread_order(params: SubmitSpreadOrderInput) -> str:
         if status.filled > 0:
             lines.append(f"**Filled:** {status.filled} @ spread price {status.avgFillPrice}")
 
-        if not filled and status.status not in ("Cancelled", "Inactive"):
-            lines.append("\n*Order is working — check ib_open_orders for updates.*")
-
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error submitting spread order")
         return f"Error submitting spread order: {e}"
 
 
@@ -2019,12 +2120,7 @@ async def ib_spread_margin_check(params: SpreadMarginCheckInput) -> str:
         if not state:
             return f"No margin data returned for {params.symbol} spread."
 
-        def _m(val) -> str:
-            try:
-                v = float(val)
-                return f"{v:,.2f}"
-            except (ValueError, TypeError):
-                return str(val) if val else "N/A"
+        _m = _format_margin_value
 
         action_desc = "BUY (enter)" if params.action.value == "BUY" else "SELL (close/reverse)"
 
@@ -2057,6 +2153,7 @@ async def ib_spread_margin_check(params: SpreadMarginCheckInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error checking spread margin")
         return f"Error checking spread margin: {e}"
 
 
@@ -2088,7 +2185,6 @@ async def ib_cancel_all_orders(params: CancelAllOrdersInput) -> str:
 
     try:
         ib = await _get_ib()
-        await asyncio.sleep(0.5)
 
         trades = ib.openTrades()
         if not trades:
@@ -2115,6 +2211,7 @@ async def ib_cancel_all_orders(params: CancelAllOrdersInput) -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error cancelling orders")
         return f"Error cancelling orders: {e}"
 
 
@@ -2204,6 +2301,7 @@ async def ib_positions_summary() -> str:
         return "\n".join(lines)
 
     except Exception as e:
+        logger.exception("Error getting position summary")
         return f"Error getting position summary: {e}"
 
 

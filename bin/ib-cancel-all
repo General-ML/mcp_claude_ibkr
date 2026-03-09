@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Cancel ALL open orders. Requires --confirm flag."""
+
+import sys, os, argparse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ib_connect import connect, get_all_open_orders, audit
+
+parser = argparse.ArgumentParser(description="Cancel All Open Orders")
+parser.add_argument("--confirm", action="store_true", help="Required to execute")
+args = parser.parse_args()
+
+ib = connect()
+try:
+    trades = get_all_open_orders(ib)
+
+    if not trades:
+        print("No open orders to cancel.")
+        sys.exit(0)
+
+    print(f"📋 Found {len(trades)} open orders:")
+    for t in trades:
+        o = t.order
+        c = t.contract
+        src = "mobile" if o.clientId == 0 else f"client={o.clientId}"
+        print(f"  #{o.orderId}: {o.action} {int(o.totalQuantity)}× {c.symbol} "
+              f"{c.lastTradeDateOrContractMonth or ''} "
+              f"{o.orderType} @ {o.lmtPrice or o.auxPrice or 'MKT'} [{src}]")
+
+    if not args.confirm:
+        print(f"\n⚠️  DRY RUN — add --confirm to cancel all {len(trades)} orders.")
+        sys.exit(0)
+
+    print(f"\n🔥 Cancelling {len(trades)} orders...")
+    for t in trades:
+        try:
+            ib.cancelOrder(t.order)
+            print(f"  ✓ Cancelled #{t.order.orderId}")
+            audit(f"CANCELLED: #{t.order.orderId} {t.order.action} {int(t.order.totalQuantity)}× {t.contract.symbol}")
+        except Exception as e:
+            print(f"  ✗ Failed #{t.order.orderId}: {e}")
+
+    ib.sleep(1)
+    print(f"\nDone — {len(trades)} cancellations sent.")
+
+finally:
+    ib.disconnect()
