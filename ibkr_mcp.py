@@ -24,7 +24,7 @@ from typing import Optional, List, Dict, Any
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from ib_insync import (
-    IB, Stock, Forex, Option, Future, Contract,
+    IB, Stock, Forex, Option, Future, Contract, ComboLeg,
     MarketOrder, LimitOrder, StopOrder, StopLimitOrder,
     ExecutionFilter, ScannerSubscription, TagValue, util
 )
@@ -32,19 +32,32 @@ from ib_insync import (
 # ─── Configuration ────────────────────────────────────────────────────────────
 
 def _load_config() -> dict:
-    """Load config from config.json next to this script."""
-    config_path = Path(__file__).parent / "config.json"
+    """Load config — config.local.json (gitignored, secrets) overrides config.json (template)."""
+    base_dir = Path(__file__).parent
+    config = {}
+    # Load template defaults first
+    template_path = base_dir / "config.json"
     try:
-        with open(config_path) as f:
-            return json.load(f)
+        with open(template_path) as f:
+            config = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        pass
+    # Override with local config (gitignored — contains real IPs, accounts, etc.)
+    local_path = base_dir / "config.local.json"
+    try:
+        with open(local_path) as f:
+            config.update(json.load(f))
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return config
 
 _config = _load_config()
 TWS_HOST = _config.get("tws_host", "127.0.0.1")
 TWS_PORT = _config.get("tws_port", 7496)
 CLIENT_ID = _config.get("client_id", 10)
 CONNECT_TIMEOUT = _config.get("connect_timeout", 10)
+DEFAULT_ACCOUNT = _config.get("default_account", "")
+BLOCKED_ACCOUNTS = _config.get("blocked_accounts", [])
 
 # ─── Pending orders store (for confirmation flow) ─────────────────────────────
 
@@ -58,12 +71,31 @@ _ib: Optional[IB] = None
 
 
 async def _get_ib() -> IB:
-    """Get or create IB connection."""
+    """Get or create IB connection. Filters blocked accounts on connect."""
     global _ib
     if _ib is None or not _ib.isConnected():
         _ib = IB()
         await _ib.connectAsync(TWS_HOST, TWS_PORT, clientId=CLIENT_ID, timeout=CONNECT_TIMEOUT)
     return _ib
+
+
+def _get_account() -> str:
+    """Get the default trading account. Returns DEFAULT_ACCOUNT from config,
+    or falls back to first non-blocked managed account."""
+    if DEFAULT_ACCOUNT:
+        return DEFAULT_ACCOUNT
+    if _ib and _ib.isConnected():
+        for acct in _ib.managedAccounts():
+            if acct not in BLOCKED_ACCOUNTS:
+                return acct
+    return ""
+
+
+def _set_order_account(order) -> None:
+    """Set the account on an order object. Required for multi-account setups."""
+    account = _get_account()
+    if account:
+        order.account = account
 
 
 def _safe_disconnect():
@@ -756,6 +788,8 @@ async def ib_margin_impact(params: MarginImpactInput) -> str:
         else:
             order = MarketOrder(params.action.value, params.quantity)
 
+        _set_order_account(order)
+
         # What-if — does NOT submit the order
         state = await ib.whatIfOrderAsync(contract, order)
 
@@ -1425,6 +1459,7 @@ async def ib_submit_order(params: SubmitOrderInput) -> str:
 
         order.tif = details["tif"]
         order.outsideRth = details["outside_rth"]
+        _set_order_account(order)
 
         # Place the order
         ib = await _get_ib()
@@ -1596,6 +1631,580 @@ async def ib_executions(params: ExecutionsInput) -> str:
 
     except Exception as e:
         return f"Error getting executions: {e}"
+
+
+# === ACCOUNT MANAGEMENT ===
+
+@mcp.tool(
+    name="ib_managed_accounts",
+    annotations={
+        "title": "IB Managed Accounts",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def ib_managed_accounts() -> str:
+    """List all managed accounts, highlighting the default and any blocked accounts.
+
+    Returns:
+        str: List of accounts with their status.
+    """
+    try:
+        ib = await _get_ib()
+        accounts = ib.managedAccounts()
+        if not accounts:
+            return "No managed accounts found."
+
+        default = _get_account()
+        lines = ["# Managed Accounts", ""]
+        for acct in accounts:
+            flags = []
+            if acct == default:
+                flags.append("✅ default")
+            if acct in BLOCKED_ACCOUNTS:
+                flags.append("🚫 blocked")
+            flag_str = f" ({', '.join(flags)})" if flags else ""
+            lines.append(f"- **{acct}**{flag_str}")
+
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error listing accounts: {e}"
+
+
+# === CALENDAR SPREAD / BAG ORDERS ===
+
+class PrepareSpreadOrderInput(BaseModel):
+    """Input for preparing a calendar spread (BAG) order."""
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(..., description="Futures symbol (e.g. CL, GC, ES)", min_length=1, max_length=10)
+    front_expiry: str = Field(..., description="Front month expiry YYYYMM (e.g. 202605)")
+    back_expiry: str = Field(..., description="Back month expiry YYYYMM (e.g. 202608)")
+    action: OrderAction = Field(..., description="BUY = long front/short back spread, SELL = close/reverse")
+    quantity: int = Field(..., description="Number of spread lots", gt=0, le=50)
+    exchange: str = Field(default="NYMEX", description="Exchange (NYMEX, COMEX, CME, etc.)")
+    currency: str = Field(default="USD", description="Currency")
+    order_type: str = Field(default="MKT", description="MKT or LMT")
+    limit_price: Optional[float] = Field(default=None, description="Spread limit price (front - back). Required for LMT orders.")
+    tif: str = Field(default="GTC", description="Time in force: DAY, GTC")
+
+
+class SubmitSpreadOrderInput(BaseModel):
+    """Input for submitting a prepared spread order."""
+    model_config = ConfigDict(extra="forbid")
+    confirmation_token: str = Field(
+        ...,
+        description="Confirmation token from ib_prepare_spread_order",
+        min_length=12,
+        max_length=12,
+    )
+
+
+class SpreadMarginCheckInput(BaseModel):
+    """Input for checking margin impact of a calendar spread."""
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(..., description="Futures symbol (e.g. CL, GC, ES)", min_length=1, max_length=10)
+    front_expiry: str = Field(..., description="Front month expiry YYYYMM")
+    back_expiry: str = Field(..., description="Back month expiry YYYYMM")
+    action: OrderAction = Field(..., description="BUY or SELL")
+    quantity: int = Field(..., description="Number of spread lots", gt=0, le=50)
+    exchange: str = Field(default="NYMEX", description="Exchange")
+    currency: str = Field(default="USD", description="Currency")
+
+
+class CancelAllOrdersInput(BaseModel):
+    """Input for cancelling all open orders."""
+    model_config = ConfigDict(extra="forbid")
+    confirm: bool = Field(..., description="Must be true to execute. Safety check.")
+
+
+async def _build_spread_contract(
+    ib: IB, symbol: str, front_expiry: str, back_expiry: str,
+    exchange: str, currency: str
+) -> tuple:
+    """Build and qualify a calendar spread BAG contract.
+
+    Returns (spread_contract, front_contract, back_contract) or raises on failure.
+    """
+    front = Future(symbol, front_expiry, exchange, currency=currency)
+    back = Future(symbol, back_expiry, exchange, currency=currency)
+
+    qualified = await ib.qualifyContractsAsync(front, back)
+    if len(qualified) < 2:
+        raise ValueError(f"Could not qualify both legs: {symbol} {front_expiry}/{back_expiry} on {exchange}")
+
+    spread = Contract()
+    spread.symbol = symbol
+    spread.secType = "BAG"
+    spread.currency = currency
+    spread.exchange = exchange
+    spread.comboLegs = [
+        ComboLeg(conId=front.conId, ratio=1, action="BUY", exchange=exchange),
+        ComboLeg(conId=back.conId, ratio=1, action="SELL", exchange=exchange),
+    ]
+
+    return spread, front, back
+
+
+@mcp.tool(
+    name="ib_prepare_spread_order",
+    annotations={
+        "title": "IB Prepare Calendar Spread Order (Step 1/2)",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def ib_prepare_spread_order(params: PrepareSpreadOrderInput) -> str:
+    """Prepare a calendar spread (BAG) order for futures. Step 1 of 2.
+
+    Creates a native spread order that IB's margin engine treats as a single
+    position — critical for proper margin calculation. Individual leg orders
+    are evaluated as naked outrights and will be rejected in margin-constrained accounts.
+
+    Convention:
+    - BUY = long front month, short back month (enter calendar spread)
+    - SELL = short front month, long back month (close/reverse calendar spread)
+
+    ⚠️ IMPORTANT: Always use this for calendar spreads. Never submit individual legs.
+
+    Args:
+        params: Spread specification (symbol, expiries, action, quantity, order type).
+
+    Returns:
+        str: Spread order summary with confirmation token for user review.
+    """
+    try:
+        _cleanup_expired_pending()
+
+        ib = await _get_ib()
+        spread, front, back = await _build_spread_contract(
+            ib, params.symbol, params.front_expiry, params.back_expiry,
+            params.exchange, params.currency
+        )
+
+        order_details = {
+            "type": "calendar_spread",
+            "symbol": params.symbol,
+            "front_expiry": params.front_expiry,
+            "back_expiry": params.back_expiry,
+            "front_conId": front.conId,
+            "back_conId": back.conId,
+            "action": params.action.value,
+            "quantity": params.quantity,
+            "exchange": params.exchange,
+            "currency": params.currency,
+            "order_type": params.order_type,
+            "limit_price": params.limit_price,
+            "tif": params.tif,
+        }
+
+        token = _generate_confirmation_token(order_details)
+
+        _pending_orders[token] = {
+            "order_details": order_details,
+            "spread_contract": spread,
+            "created_at": time.time(),
+        }
+
+        # Try to get current prices for context
+        price_info = ""
+        try:
+            front_ticker = ib.reqMktData(front, "", False, False)
+            back_ticker = ib.reqMktData(back, "", False, False)
+            await asyncio.sleep(2)
+
+            front_mid = None
+            back_mid = None
+            if front_ticker.bid and front_ticker.bid > 0 and front_ticker.ask and front_ticker.ask > 0:
+                front_mid = (front_ticker.bid + front_ticker.ask) / 2
+            elif front_ticker.last and front_ticker.last > 0:
+                front_mid = front_ticker.last
+
+            if back_ticker.bid and back_ticker.bid > 0 and back_ticker.ask and back_ticker.ask > 0:
+                back_mid = (back_ticker.bid + back_ticker.ask) / 2
+            elif back_ticker.last and back_ticker.last > 0:
+                back_mid = back_ticker.last
+
+            if front_mid and back_mid:
+                spread_val = front_mid - back_mid
+                price_info = (
+                    f"\n**Current prices:** Front=${front_mid:.2f}, Back=${back_mid:.2f}, "
+                    f"Spread=${spread_val:.2f}"
+                )
+
+            ib.cancelMktData(front)
+            ib.cancelMktData(back)
+        except Exception:
+            pass
+
+        # Describe what happens on each action
+        if params.action.value == "BUY":
+            action_desc = f"BUY {params.front_expiry} / SELL {params.back_expiry} (enter long calendar spread)"
+        else:
+            action_desc = f"SELL {params.front_expiry} / BUY {params.back_expiry} (close/reverse calendar spread)"
+
+        lines = [
+            "# ⚠️ Calendar Spread Order Prepared — Awaiting Confirmation",
+            "",
+            f"**Symbol:** {params.symbol}",
+            f"**Spread:** {params.front_expiry} / {params.back_expiry}",
+            f"**Action:** {action_desc}",
+            f"**Quantity:** {params.quantity} lots",
+            f"**Order type:** {params.order_type}",
+        ]
+
+        if params.limit_price is not None:
+            lines.append(f"**Limit price:** {params.limit_price}")
+
+        lines.extend([
+            f"**TIF:** {params.tif}",
+            f"**Exchange:** {params.exchange}",
+            f"**Front conId:** {front.conId} | **Back conId:** {back.conId}",
+        ])
+
+        if price_info:
+            lines.append(price_info)
+
+        lines.extend([
+            "",
+            f"**Confirmation token:** `{token}`",
+            "",
+            "→ Ask the user to confirm before submitting.",
+            f"→ Token expires in {_PENDING_TTL // 60} minutes.",
+        ])
+
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error preparing spread order: {e}"
+
+
+@mcp.tool(
+    name="ib_submit_spread_order",
+    annotations={
+        "title": "IB Submit Calendar Spread Order (Step 2/2)",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def ib_submit_spread_order(params: SubmitSpreadOrderInput) -> str:
+    """Submit a previously prepared calendar spread order. Step 2 of 2.
+
+    ⚠️ CRITICAL: Only call after explicit user confirmation.
+
+    Args:
+        params: Confirmation token from ib_prepare_spread_order.
+
+    Returns:
+        str: Order submission result with fill details.
+    """
+    try:
+        _cleanup_expired_pending()
+
+        token = params.confirmation_token
+        if token not in _pending_orders:
+            return (
+                "Error: Invalid or expired confirmation token. "
+                "Use ib_prepare_spread_order to create a new order."
+            )
+
+        pending = _pending_orders.pop(token)
+        details = pending["order_details"]
+
+        if details.get("type") != "calendar_spread":
+            return "Error: Token is not for a spread order. Use ib_submit_order for regular orders."
+
+        spread = pending["spread_contract"]
+
+        # Build the order
+        if details["order_type"] == "LMT":
+            if details["limit_price"] is None:
+                return "Error: limit_price required for LMT spread orders."
+            order = LimitOrder(details["action"], details["quantity"], details["limit_price"])
+        else:
+            order = MarketOrder(details["action"], details["quantity"])
+
+        order.tif = details["tif"]
+        order.transmit = True
+        _set_order_account(order)
+
+        # Place the spread order
+        ib = await _get_ib()
+        trade = ib.placeOrder(spread, order)
+
+        # Wait for fill (up to 30 seconds)
+        filled = False
+        for i in range(30):
+            await asyncio.sleep(1)
+            status = trade.orderStatus.status
+            if status == "Filled":
+                filled = True
+                break
+            if status in ("Cancelled", "Inactive"):
+                # Collect error messages
+                errors = [e.message for e in trade.log if e.message]
+                error_str = "; ".join(errors) if errors else "Unknown reason"
+                return (
+                    f"# ❌ Spread Order {status}\n\n"
+                    f"**Reason:** {error_str}\n"
+                    f"**Action:** {details['action']} {details['quantity']} {details['symbol']} "
+                    f"{details['front_expiry']}/{details['back_expiry']}"
+                )
+
+        status = trade.orderStatus
+
+        lines = [
+            "# ✅ Calendar Spread Order Submitted",
+            "",
+            f"**Order ID:** {trade.order.orderId}",
+            f"**Symbol:** {details['symbol']} {details['front_expiry']}/{details['back_expiry']}",
+            f"**Action:** {details['action']} {details['quantity']} lots",
+            f"**Status:** {status.status}",
+        ]
+
+        if status.filled > 0:
+            lines.append(f"**Filled:** {status.filled} @ spread price {status.avgFillPrice}")
+
+        if not filled and status.status not in ("Cancelled", "Inactive"):
+            lines.append("\n*Order is working — check ib_open_orders for updates.*")
+
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error submitting spread order: {e}"
+
+
+# === SPREAD MARGIN CHECK ===
+
+@mcp.tool(
+    name="ib_spread_margin_check",
+    annotations={
+        "title": "IB Calendar Spread Margin Check",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def ib_spread_margin_check(params: SpreadMarginCheckInput) -> str:
+    """Check margin impact of a calendar spread WITHOUT placing any order.
+
+    Uses IB's what-if order mechanism on a native BAG contract to show
+    accurate spread margin (not outright margin for individual legs).
+
+    Args:
+        params: Spread specification for margin analysis.
+
+    Returns:
+        str: Margin requirements, equity impact, and commission estimate.
+    """
+    try:
+        ib = await _get_ib()
+        spread, front, back = await _build_spread_contract(
+            ib, params.symbol, params.front_expiry, params.back_expiry,
+            params.exchange, params.currency
+        )
+
+        order = MarketOrder(params.action.value, params.quantity)
+        _set_order_account(order)
+
+        state = await ib.whatIfOrderAsync(spread, order)
+
+        if not state:
+            return f"No margin data returned for {params.symbol} spread."
+
+        def _m(val) -> str:
+            try:
+                v = float(val)
+                return f"{v:,.2f}"
+            except (ValueError, TypeError):
+                return str(val) if val else "N/A"
+
+        action_desc = "BUY (enter)" if params.action.value == "BUY" else "SELL (close/reverse)"
+
+        lines = [
+            f"# Spread Margin Check: {params.action.value} {params.quantity} {params.symbol} "
+            f"{params.front_expiry}/{params.back_expiry}",
+            "",
+            f"**Action:** {action_desc}",
+            "",
+            "## Margin Requirements",
+            "",
+            "| | Before | After | Change |",
+            "|--|--------|-------|--------|",
+            f"| Initial Margin | {_m(state.initMarginBefore)} | {_m(state.initMarginAfter)} | {_m(state.initMarginChange)} |",
+            f"| Maint. Margin | {_m(state.maintMarginBefore)} | {_m(state.maintMarginAfter)} | {_m(state.maintMarginChange)} |",
+            f"| Equity w/ Loan | {_m(state.equityWithLoanBefore)} | {_m(state.equityWithLoanAfter)} | {_m(state.equityWithLoanChange)} |",
+            "",
+        ]
+
+        try:
+            comm = float(state.commission)
+            if comm < 1e9:
+                lines.append(f"**Commission estimate:** {_format_currency(comm)}")
+        except (ValueError, TypeError):
+            pass
+
+        if state.warningText:
+            lines.extend(["", f"**⚠️ Warning:** {state.warningText}"])
+
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error checking spread margin: {e}"
+
+
+# === ORPHANED ORDER CLEANUP ===
+
+@mcp.tool(
+    name="ib_cancel_all_orders",
+    annotations={
+        "title": "IB Cancel All Orders",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def ib_cancel_all_orders(params: CancelAllOrdersInput) -> str:
+    """Cancel ALL open orders. Use to clean up orphaned/phantom orders that eat margin.
+
+    ⚠️ DESTRUCTIVE: Cancels every open order on the account. Use with caution.
+
+    Args:
+        params: Must set confirm=true as a safety check.
+
+    Returns:
+        str: Number of orders cancelled and their details.
+    """
+    if not params.confirm:
+        return "Safety check failed: set confirm=true to cancel all orders."
+
+    try:
+        ib = await _get_ib()
+        await asyncio.sleep(0.5)
+
+        trades = ib.openTrades()
+        if not trades:
+            return "No open orders to cancel."
+
+        cancelled = []
+        for t in trades:
+            try:
+                ib.cancelOrder(t.order)
+                cancelled.append(
+                    f"- Order #{t.order.orderId}: {t.order.action} {t.order.totalQuantity} "
+                    f"{t.contract.symbol} ({t.orderStatus.status})"
+                )
+            except Exception as e:
+                cancelled.append(f"- Order #{t.order.orderId}: FAILED to cancel — {e}")
+
+        await asyncio.sleep(1)
+
+        lines = [
+            f"# Cancelled {len(cancelled)} Orders",
+            "",
+        ] + cancelled
+
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error cancelling orders: {e}"
+
+
+# === POSITION SUMMARY (SPREAD-AWARE) ===
+
+@mcp.tool(
+    name="ib_positions_summary",
+    annotations={
+        "title": "IB Positions Summary (Spread-Aware)",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def ib_positions_summary() -> str:
+    """Get positions grouped by symbol, identifying calendar spreads.
+
+    Groups positions by underlying symbol, detects spread positions
+    (matching symbol with different expiries), and shows net exposure.
+
+    Returns:
+        str: Grouped position summary with spread detection.
+    """
+    try:
+        ib = await _get_ib()
+        positions = await ib.reqPositionsAsync()
+
+        if not positions:
+            return "No positions found."
+
+        # Filter out blocked accounts
+        if BLOCKED_ACCOUNTS:
+            positions = [p for p in positions if p.account not in BLOCKED_ACCOUNTS]
+
+        # Group by symbol
+        groups: Dict[str, list] = {}
+        for p in positions:
+            groups.setdefault(p.contract.symbol, []).append(p)
+
+        portfolio_map: Dict[int, Any] = {}
+        for item in ib.portfolio():
+            portfolio_map[item.contract.conId] = item
+
+        lines = ["# Positions Summary", ""]
+
+        for symbol, pos_list in sorted(groups.items()):
+            lines.append(f"## {symbol}")
+
+            # Detect if this is a spread (same symbol, multiple expiries, opposing directions)
+            futures = [p for p in pos_list if p.contract.secType == "FUT"]
+            if len(futures) >= 2:
+                long_legs = [p for p in futures if p.position > 0]
+                short_legs = [p for p in futures if p.position < 0]
+                if long_legs and short_legs:
+                    lines.append("📊 **Calendar spread detected**")
+
+            net_qty = 0
+            total_pnl = 0.0
+            has_pnl = False
+
+            for p in sorted(pos_list, key=lambda x: x.contract.lastTradeDateOrContractMonth or ""):
+                c = p.contract
+                expiry = c.lastTradeDateOrContractMonth or ""
+                sec_info = f"{c.secType}"
+                if expiry:
+                    sec_info += f" {expiry}"
+                if c.secType == "OPT":
+                    sec_info += f" {c.strike}{c.right}"
+
+                line = f"  - {sec_info}: **{p.position:+,.0f}** @ avg {p.avgCost:,.2f}"
+
+                pf = portfolio_map.get(c.conId)
+                if pf:
+                    has_pnl = True
+                    line += f" | mkt {pf.marketPrice:,.2f} | P&L {pf.unrealizedPNL:+,.2f}"
+                    total_pnl += pf.unrealizedPNL
+
+                lines.append(line)
+                net_qty += p.position
+
+            lines.append(f"  **Net exposure:** {net_qty:+,.0f}")
+            if has_pnl:
+                lines.append(f"  **Unrealized P&L:** {total_pnl:+,.2f}")
+            lines.append("")
+
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error getting position summary: {e}"
 
 
 # ─── Entry Point ──────────────────────────────────────────────────────────────

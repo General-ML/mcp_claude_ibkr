@@ -3,5 +3,7 @@
   "tws_port": 7496,
   "client_id": 10,
   "connect_timeout": 10,
-  "pending_order_ttl_seconds": 300
+  "pending_order_ttl_seconds": 300,
+  "default_account": "",
+  "blocked_accounts": []
 }

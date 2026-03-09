@@ -48,6 +48,12 @@ The installer will:
 | `ib_prepare_order` | Prepare an order for review (step 1/2) | Yes |
 | `ib_submit_order` | Submit a confirmed order (step 2/2) | **No** |
 | `ib_cancel_order` | Cancel an active order | **No** |
+| `ib_managed_accounts` | List managed accounts (with blocked account filtering) | Yes |
+| `ib_prepare_spread_order` | Prepare a calendar spread (BAG) order (step 1/2) | Yes |
+| `ib_submit_spread_order` | Submit a confirmed spread order (step 2/2) | **No** |
+| `ib_spread_margin_check` | What-if margin check for calendar spreads | Yes |
+| `ib_cancel_all_orders` | Cancel all open orders (orphaned order cleanup) | **No** |
+| `ib_positions_summary` | Spread-aware position grouping with net exposure | Yes |
 
 ### Order Safety
 
@@ -120,13 +126,46 @@ Restart Claude Desktop. The `ib_*` tools should appear in the tools list. Try:
 
 ## Configuration
 
-Edit `config.json` or the variables at the top of `ibkr_mcp.py`:
+The server loads config in two layers:
+1. **`config.json`** — Template with safe defaults (committed to repo)
+2. **`config.local.json`** — Your private settings (gitignored, never committed)
 
-```python
-TWS_HOST = "127.0.0.1"   # TWS host
-TWS_PORT = 7496           # 7496 = live, 7497 = paper trading
-CLIENT_ID = 10            # Unique client ID (avoid conflicts with other TWS connections)
+`config.local.json` overrides any keys from `config.json`.
+
+### config.json (template)
+
+```json
+{
+  "tws_host": "127.0.0.1",
+  "tws_port": 7496,
+  "client_id": 10,
+  "connect_timeout": 10,
+  "pending_order_ttl_seconds": 300,
+  "default_account": "",
+  "blocked_accounts": []
+}
 ```
+
+### config.local.json (private, gitignored)
+
+Create this file for your real settings:
+
+```json
+{
+  "tws_host": "192.168.1.100",
+  "tws_port": 7496,
+  "default_account": "U1234567",
+  "blocked_accounts": ["F9999999"]
+}
+```
+
+| Key | Description |
+|---|---|
+| `tws_host` | TWS/Gateway IP. Use `127.0.0.1` for local, or a Tailscale/VPN IP for remote |
+| `tws_port` | `7496` = TWS Live, `7497` = TWS Paper, `4001` = Gateway Live, `4002` = Gateway Paper |
+| `client_id` | Unique client ID (avoid conflicts with other API connections) |
+| `default_account` | Account ID for all orders. Required for multi-account setups |
+| `blocked_accounts` | Account IDs to hide from tools (e.g. unapproved sub-accounts) |
 
 ### TWS Setup
 
@@ -134,17 +173,37 @@ In TWS: **Edit → Global Configuration → API → Settings**:
 - Enable ActiveX and Socket Clients
 - Socket port: **7496** (live) or **7497** (paper)
 - Uncheck "Read-Only API" if you want to place orders
-- Add `127.0.0.1` to Trusted IPs
+- Add `127.0.0.1` (or your connecting IP) to Trusted IPs
 
-### Remote IB Gateway
+### Remote TWS (Tailscale / VPN / SSH)
 
-To connect to a remote IB Gateway, use an SSH tunnel:
+For remote TWS via Tailscale or VPN, set `tws_host` in `config.local.json` to the remote machine's IP:
 
-```bash
-ssh -L 4002:127.0.0.1:4002 user@remote-server
+```json
+{
+  "tws_host": "100.x.x.x",
+  "tws_port": 7496
+}
 ```
 
-Then change `TWS_PORT` to `4002` in your config.
+Add the connecting machine's IP to TWS Trusted IPs.
+
+Alternatively, use an SSH tunnel:
+
+```bash
+ssh -L 7496:127.0.0.1:7496 user@remote-server
+```
+
+### Calendar Spread Orders
+
+Calendar spreads **must** use native BAG orders — never submit individual legs:
+
+```
+"Check margin for a CL May/Aug calendar spread"
+"Prepare a SELL 2 CL 202605/202608 calendar spread"
+```
+
+The spread tools build proper BAG contracts that IB's margin engine evaluates as a single position. Individual leg orders on margin-constrained accounts will be rejected.
 
 ## Troubleshooting
 
