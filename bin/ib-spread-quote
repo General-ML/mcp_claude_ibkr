@@ -2,6 +2,7 @@
 """Get quotes for a calendar spread (front and back months + spread value)."""
 
 import sys, os, math, argparse
+print("WARNING: This script connects directly to TWS. Use 'mcp-query ib_market_data' instead.", file=sys.stderr)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ib_connect import connect, get_contract_by_expiry, CONTRACTS
 

@@ -2,6 +2,7 @@
 """Place a calendar spread (BAG) order. Requires --confirm for live execution."""
 
 import sys, os, argparse, time
+print("WARNING: This script connects directly to TWS. Use 'mcp-query ib_prepare_spread_order' instead.", file=sys.stderr)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ib_connect import (
     connect, build_spread_contract, get_account, audit,

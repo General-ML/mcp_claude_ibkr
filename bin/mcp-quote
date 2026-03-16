@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Get market data quote via MCP server
+# Usage: mcp-quote <symbol> [sec_type]
+# Examples:
+#   mcp-quote AAPL
+#   mcp-quote MCL FUT
+#   mcp-quote ES FUT
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+    echo "Usage: mcp-quote <symbol> [sec_type]" >&2
+    exit 1
+fi
+
+SYMBOL="$1"
+SEC_TYPE="${2:-STK}"
+
+exec "$(dirname "$0")/mcp-query" ib_market_data "{\"symbol\": \"$SYMBOL\", \"sec_type\": \"$SEC_TYPE\"}"

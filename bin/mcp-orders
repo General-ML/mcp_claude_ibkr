@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Show IBKR open orders via MCP server
+exec "$(dirname "$0")/mcp-query" ib_open_orders '{}'

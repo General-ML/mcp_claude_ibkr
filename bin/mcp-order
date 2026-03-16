@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Place an order via MCP server (prepare + submit)
+# Usage: mcp-order <action> <symbol> <qty> <order_type> <price> [options]
+# Examples:
+#   mcp-order BUY MCL 1 LMT 85.50
+#   mcp-order SELL MCL 1 STP 82.00
+#   mcp-order BUY MCL 1 MKT
+#   mcp-order BUY MCL 1 LMT 85.50 --sec-type FUT --expiry 20260319 --orth --gtc
+set -euo pipefail
+
+BIN="$(dirname "$0")"
+
+if [ $# -lt 3 ]; then
+    echo "Usage: mcp-order <action> <symbol> <qty> <order_type> [price] [--sec-type FUT] [--expiry 20260319] [--orth] [--gtc]" >&2
+    exit 1
+fi
+
+ACTION="$1"; SYMBOL="$2"; QTY="$3"; OTYPE="${4:-MKT}"; PRICE="${5:-0}"
+
+# Parse optional flags
+SEC_TYPE="FUT"
+EXPIRY=""
+ORTH="true"
+TIF="GTC"
+
+shift; shift; shift
+[ $# -ge 1 ] && shift  # order type
+[ $# -ge 1 ] && shift  # price
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --sec-type) SEC_TYPE="$2"; shift 2;;
+        --expiry) EXPIRY="$2"; shift 2;;
+        --orth) ORTH="true"; shift;;
+        --no-orth) ORTH="false"; shift;;
+        --gtc) TIF="GTC"; shift;;
+        --day) TIF="DAY"; shift;;
+        *) echo "Unknown option: $1" >&2; exit 1;;
+    esac
+done
+
+# Build prepare params
+PARAMS="{\"symbol\": \"$SYMBOL\", \"sec_type\": \"$SEC_TYPE\", \"action\": \"$ACTION\", \"quantity\": $QTY, \"order_type\": \"$OTYPE\""
+
+if [ "$OTYPE" = "LMT" ]; then
+    PARAMS="$PARAMS, \"limit_price\": $PRICE"
+elif [ "$OTYPE" = "STP" ]; then
+    PARAMS="$PARAMS, \"stop_price\": $PRICE"
+fi
+
+PARAMS="$PARAMS, \"outside_rth\": $ORTH, \"tif\": \"$TIF\""
+
+if [ -n "$EXPIRY" ]; then
+    PARAMS="$PARAMS, \"expiry\": \"$EXPIRY\""
+fi
+
+PARAMS="$PARAMS}"
+
+echo "Preparing: $ACTION $QTY $SYMBOL $OTYPE @$PRICE"
+PREPARE_RESULT=$("$BIN/mcp-query" ib_prepare_order "$PARAMS" 2>&1)
+echo "$PREPARE_RESULT"
+
+# Extract order token from prepare result
+TOKEN=$(echo "$PREPARE_RESULT" | grep -oP 'Token: `\K[^`]+' || echo "")
+if [ -z "$TOKEN" ]; then
+    TOKEN=$(echo "$PREPARE_RESULT" | grep -oP 'order_token["\s:]+\K[a-f0-9-]+' || echo "")
+fi
+
+if [ -z "$TOKEN" ]; then
+    echo "ERROR: Could not extract order token from prepare result" >&2
+    exit 1
+fi
+
+echo ""
+echo "Submitting with token: $TOKEN"
+"$BIN/mcp-query" ib_submit_order "{\"order_token\": \"$TOKEN\"}"

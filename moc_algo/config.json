@@ -1,0 +1,46 @@
+{
+  "signals": {
+    "SPY":  {"exchange": "ARCA",    "label": "S&P 500",         "trade": "MES",  "weight": 1.0},
+    "QQQ":  {"exchange": "NASDAQ",  "label": "Nasdaq 100",      "trade": "MNQ",  "weight": 1.0},
+    "DIA":  {"exchange": "ARCA",    "label": "Dow 30",          "trade": "MYM",  "weight": 0.7},
+    "IWM":  {"exchange": "ARCA",    "label": "Russell 2000",    "trade": "M2K",  "weight": 0.7},
+    "XLE":  {"exchange": "ARCA",    "label": "Energy",          "trade": "MCL",  "weight": 0.8},
+    "XLF":  {"exchange": "ARCA",    "label": "Financials",      "trade": null,   "weight": 0.5},
+    "XLK":  {"exchange": "ARCA",    "label": "Technology",      "trade": null,   "weight": 0.5},
+    "XLI":  {"exchange": "ARCA",    "label": "Industrials",     "trade": null,   "weight": 0.4},
+    "XLP":  {"exchange": "ARCA",    "label": "Consumer Staples","trade": null,   "weight": 0.3},
+    "XLU":  {"exchange": "ARCA",    "label": "Utilities",       "trade": null,   "weight": 0.3},
+    "XLV":  {"exchange": "ARCA",    "label": "Healthcare",      "trade": null,   "weight": 0.4},
+    "XLB":  {"exchange": "ARCA",    "label": "Materials",       "trade": null,   "weight": 0.3},
+    "XLRE": {"exchange": "ARCA",    "label": "Real Estate",     "trade": null,   "weight": 0.3},
+    "GLD":  {"exchange": "ARCA",    "label": "Gold",            "trade": "MGC",  "weight": 0.8},
+    "USO":  {"exchange": "ARCA",    "label": "Oil",             "trade": "MCL",  "weight": 0.6},
+    "TLT":  {"exchange": "NASDAQ",  "label": "20Y+ Treasury",   "trade": null,   "weight": 0.5},
+    "JETS": {"exchange": "ARCA",    "label": "Airlines",        "trade": null,   "weight": 0.3},
+    "UNG":  {"exchange": "ARCA",    "label": "Natural Gas",     "trade": null,   "weight": 0.4}
+  },
+  "instruments": {
+    "MES":  {"exchange": "CME",   "sec_type": "FUT", "multiplier": 5,    "tick_value": 1.25, "margin": 1400},
+    "MNQ":  {"exchange": "CME",   "sec_type": "FUT", "multiplier": 2,    "tick_value": 0.50, "margin": 1800},
+    "MYM":  {"exchange": "CBOT",  "sec_type": "FUT", "multiplier": 0.5,  "tick_value": 0.50, "margin": 900},
+    "M2K":  {"exchange": "CME",   "sec_type": "FUT", "multiplier": 5,    "tick_value": 0.50, "margin": 700},
+    "MCL":  {"exchange": "NYMEX", "sec_type": "FUT", "multiplier": 100,  "tick_value": 1.00, "margin": 1400},
+    "MGC":  {"exchange": "COMEX", "sec_type": "FUT", "multiplier": 10,   "tick_value": 1.00, "margin": 1000}
+  },
+  "risk": {
+    "max_positions": 4,
+    "max_total_risk_usd": 200,
+    "per_position_stop_usd": 75,
+    "flatten_time_et": "15:59:00",
+    "min_imbalance_score": 0.6,
+    "position_size": 1
+  },
+  "timing": {
+    "subscribe_time_et": "15:30:00",
+    "signal_start_et": "15:45:00",
+    "entry_window_start_et": "15:50:00",
+    "entry_window_end_et": "15:55:00",
+    "flatten_time_et": "15:59:00",
+    "disconnect_time_et": "16:02:00"
+  }
+}

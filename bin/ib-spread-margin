@@ -2,6 +2,7 @@
 """Check margin impact of a calendar spread without placing any order."""
 
 import sys, os, argparse
+print("WARNING: This script connects directly to TWS. Use 'mcp-query ib_spread_margin_check' instead.", file=sys.stderr)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ib_connect import connect, build_spread_contract, get_account, CONTRACTS, MarketOrder
 

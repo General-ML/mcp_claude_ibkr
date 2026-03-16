@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Show IBKR account summary via MCP server
+exec "$(dirname "$0")/mcp-query" ib_account_summary '{}'

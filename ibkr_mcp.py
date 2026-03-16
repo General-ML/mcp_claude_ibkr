@@ -11,12 +11,18 @@ Orders require a two-step flow:
 Connection: Local TWS on 127.0.0.1:7496 (live) or 7497 (paper)
 """
 
+import asyncio
+# Python 3.14+ eventkit compatibility fix — must be before ib_insync import
+try:
+    asyncio.get_running_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 import json
 import secrets
 import math
 import time
 import logging
-import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -95,9 +101,10 @@ def _get_account() -> str:
     return ""
 
 
-def _set_order_account(order) -> None:
-    """Set the account on an order object. Required for multi-account setups."""
-    account = _get_account()
+def _set_order_account(order, target_account: str = None) -> None:
+    """Set the account on an order object. Required for multi-account setups.
+    If target_account is provided, uses that instead of the default."""
+    account = target_account or _get_account()
     if account:
         order.account = account
 
@@ -156,6 +163,21 @@ def _contract_from_params(
         c.exchange = exchange
         c.currency = currency
         return c
+
+
+async def _resolve_front_month(ib, contract) -> Contract:
+    """For futures without expiry, resolve to the nearest front-month contract."""
+    if contract.secType != "FUT" or contract.lastTradeDateOrContractMonth:
+        return contract
+    details = await ib.reqContractDetailsAsync(contract)
+    if details:
+        details.sort(key=lambda d: d.contract.lastTradeDateOrContractMonth)
+        resolved = details[0].contract
+        logger.info("Auto-resolved %s future to expiry %s (%s)",
+                    contract.symbol, resolved.lastTradeDateOrContractMonth,
+                    resolved.localSymbol)
+        return resolved
+    raise ValueError(f"Could not resolve front-month contract for {contract.symbol}")
 
 
 def _generate_confirmation_token(order_details: dict) -> str:
@@ -276,6 +298,9 @@ class HistoricalDataInput(BaseModel):
     sec_type: str = Field(default="STK", description="Security type: STK, FX, OPT, FUT")
     exchange: str = Field(default="SMART", description="Exchange")
     currency: str = Field(default="USD", description="Currency")
+    expiry: Optional[str] = Field(default=None, description="Expiry date YYYYMMDD (required for OPT/FUT, e.g. '20260420')")
+    strike: Optional[float] = Field(default=None, description="Strike price (required for OPT)")
+    right: Optional[str] = Field(default=None, description="Option right: C or P (required for OPT)")
     duration: str = Field(
         default="30 D",
         description="Duration string: e.g. '30 D', '6 M', '1 Y', '3600 S'"
@@ -289,6 +314,10 @@ class HistoricalDataInput(BaseModel):
         description="Data type: TRADES, MIDPOINT, BID, ASK, ADJUSTED_LAST, HISTORICAL_VOLATILITY, OPTION_IMPLIED_VOLATILITY"
     )
     use_rth: bool = Field(default=True, description="Regular trading hours only")
+    output_path: Optional[str] = Field(
+        default=None,
+        description="If set, save bars as Parquet to this path (e.g. '/path/to/data/SPY_15min.parquet'). Returns summary instead of full bars."
+    )
 
 
 class OrderType(str, Enum):
@@ -321,6 +350,7 @@ class PrepareOrderInput(BaseModel):
     right: Optional[str] = Field(default=None, description="C or P (for OPT)")
     tif: str = Field(default="DAY", description="Time in force: DAY, GTC, IOC, GTD")
     outside_rth: bool = Field(default=False, description="Allow execution outside regular trading hours")
+    account: Optional[str] = Field(default=None, description="Target account ID (e.g. F24557577). Defaults to config default_account if not specified.")
 
     @field_validator("limit_price")
     @classmethod
@@ -927,6 +957,8 @@ async def ib_market_data(params: MarketDataInput) -> str:
     Supports stocks, forex, options, and futures. For options, provide
     sec_type="OPT" with expiry, strike, and right parameters.
 
+    For futures without an expiry, auto-resolves to the front-month contract.
+
     Example option query: symbol="XLE", sec_type="OPT", expiry="20260220",
     strike=50, right="P"
 
@@ -942,6 +974,19 @@ async def ib_market_data(params: MarketDataInput) -> str:
             params.symbol, params.sec_type, params.exchange, params.currency,
             params.expiry, params.strike, params.right,
         )
+
+        # For futures without expiry, auto-resolve to front month
+        if params.sec_type == "FUT" and not params.expiry:
+            details = await ib.reqContractDetailsAsync(contract)
+            if details:
+                # Sort by expiry, pick the nearest
+                details.sort(key=lambda d: d.contract.lastTradeDateOrContractMonth)
+                contract = details[0].contract
+                logger.info("Auto-resolved %s future to expiry %s",
+                           params.symbol, contract.lastTradeDateOrContractMonth)
+            else:
+                return f"Could not resolve front-month contract for {params.symbol}. Try specifying expiry."
+
         await ib.qualifyContractsAsync(contract)
 
         # reqTickersAsync handles snapshot lifecycle automatically (await + cleanup)
@@ -1036,8 +1081,10 @@ async def ib_historical_data(params: HistoricalDataInput) -> str:
     try:
         ib = await _get_ib()
         contract = _contract_from_params(
-            params.symbol, params.sec_type, params.exchange, params.currency
+            params.symbol, params.sec_type, params.exchange, params.currency,
+            expiry=params.expiry, strike=params.strike, right=params.right,
         )
+        contract = await _resolve_front_month(ib, contract)
         await ib.qualifyContractsAsync(contract)
 
         bars = await ib.reqHistoricalDataAsync(
@@ -1067,6 +1114,25 @@ async def ib_historical_data(params: HistoricalDataInput) -> str:
                 "barCount": bar.barCount if hasattr(bar, "barCount") and bar.barCount is not None and not math.isnan(bar.barCount) else None,
             })
 
+        # Save to Parquet if output_path is set
+        if params.output_path:
+            import pandas as pd
+            df = pd.DataFrame(data)
+            df["date"] = pd.to_datetime(df["date"], utc=True)
+            df = df.set_index("date")
+            out = Path(params.output_path).expanduser()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            df.to_parquet(str(out))
+            return json.dumps({
+                "symbol": params.symbol,
+                "duration": params.duration,
+                "bar_size": params.bar_size,
+                "bars_count": len(data),
+                "date_range": f"{data[0]['date']} → {data[-1]['date']}",
+                "saved_to": str(out),
+                "size_bytes": out.stat().st_size,
+            }, indent=2, default=str)
+
         summary = {
             "symbol": params.symbol,
             "duration": params.duration,
@@ -1081,6 +1147,304 @@ async def ib_historical_data(params: HistoricalDataInput) -> str:
     except Exception as e:
         logger.exception("Error getting historical data for %s", params.symbol)
         return f"Error getting historical data for {params.symbol}: {e}"
+
+
+# === BULK HISTORICAL EXPORT ===
+
+class HistoricalExportInput(BaseModel):
+    """Input for bulk historical data export to Parquet."""
+    model_config = ConfigDict(extra="forbid")
+    symbols: List[str] = Field(
+        ...,
+        description="List of ticker symbols to export (e.g. ['SPY', 'QQQ', 'CL'])",
+        min_length=1,
+        max_length=50,
+    )
+    sec_type: str = Field(default="STK", description="Security type: STK, FX, OPT, FUT (applied to all symbols)")
+    exchange: str = Field(default="SMART", description="Exchange (applied to all symbols)")
+    currency: str = Field(default="USD", description="Currency")
+    expiry: Optional[str] = Field(default=None, description="Expiry YYYYMMDD (for FUT/OPT, applied to all)")
+    bar_sizes: List[str] = Field(
+        default=["1 day"],
+        description="Bar sizes to pull for each symbol: '1 min','5 mins','15 mins','30 mins','1 hour','1 day'"
+    )
+    duration: str = Field(
+        default="2 Y",
+        description="Duration string: e.g. '30 D', '6 M', '1 Y', '2 Y'"
+    )
+    what_to_show: str = Field(default="TRADES", description="Data type: TRADES, MIDPOINT, BID, ASK")
+    use_rth: bool = Field(default=True, description="Regular trading hours only")
+    output_dir: str = Field(
+        ...,
+        description="Directory to save Parquet files (e.g. '/home/user/data/historical')"
+    )
+
+
+# IB rate limit: max 60 historical data requests in 10 minutes
+# We pace at ~2 seconds between requests to stay safe
+_HIST_PACE_SECONDS = 2.0
+
+_BAR_SIZE_TAG = {
+    "1 secs": "1sec",
+    "5 secs": "5sec",
+    "10 secs": "10sec",
+    "15 secs": "15sec",
+    "30 secs": "30sec",
+    "1 min": "1min",
+    "2 mins": "2min",
+    "3 mins": "3min",
+    "5 mins": "5min",
+    "10 mins": "10min",
+    "15 mins": "15min",
+    "20 mins": "20min",
+    "30 mins": "30min",
+    "1 hour": "1hour",
+    "2 hours": "2hour",
+    "3 hours": "3hour",
+    "4 hours": "4hour",
+    "8 hours": "8hour",
+    "1 day": "daily",
+    "1 week": "weekly",
+    "1 month": "monthly",
+}
+
+# IB max duration per bar size (conservative)
+_BAR_SIZE_MAX_DURATION = {
+    "1 secs": "1800 S",
+    "5 secs": "3600 S",
+    "10 secs": "7200 S",
+    "15 secs": "7200 S",
+    "30 secs": "1800 S",
+    "1 min": "1 D",
+    "2 mins": "2 D",
+    "3 mins": "3 D",
+    "5 mins": "1 W",
+    "10 mins": "1 W",
+    "15 mins": "2 W",
+    "20 mins": "2 W",
+    "30 mins": "1 M",
+    "1 hour": "4 M",
+    "2 hours": "1 Y",
+    "3 hours": "1 Y",
+    "4 hours": "1 Y",
+    "8 hours": "1 Y",
+    "1 day": "20 Y",
+    "1 week": "20 Y",
+    "1 month": "20 Y",
+}
+
+
+@mcp.tool(
+    name="ib_historical_export",
+    annotations={
+        "title": "IB Historical Data Bulk Export",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def ib_historical_export(params: HistoricalExportInput) -> str:
+    """Bulk export historical OHLCV data to Parquet files.
+
+    Loops through symbols × bar_sizes, pulls data from IB, and saves each
+    combination as a Parquet file. Paces requests to respect IB rate limits.
+
+    For sub-hourly bars where IB limits duration, automatically chunks into
+    multiple requests and concatenates the results.
+
+    File naming: {symbol}_{bar_tag}.parquet (e.g. SPY_15min.parquet)
+
+    Args:
+        params: Symbols, bar sizes, duration, and output directory.
+
+    Returns:
+        str: Summary of exported files with bar counts and any errors.
+    """
+    import pandas as pd
+
+    try:
+        ib = await _get_ib()
+    except Exception as e:
+        return f"Failed to connect to IB: {e}"
+
+    out_dir = Path(params.output_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    results = []
+    errors = []
+
+    for symbol in params.symbols:
+        contract = _contract_from_params(
+            symbol, params.sec_type, params.exchange, params.currency,
+            expiry=params.expiry,
+        )
+        try:
+            contract = await _resolve_front_month(ib, contract)
+            await ib.qualifyContractsAsync(contract)
+        except Exception as e:
+            errors.append(f"{symbol}: qualify failed — {e}")
+            continue
+
+        for bar_size in params.bar_sizes:
+            tag = _BAR_SIZE_TAG.get(bar_size, bar_size.replace(" ", ""))
+            filename = f"{symbol}_{tag}.parquet"
+            filepath = out_dir / filename
+
+            try:
+                # Check if we need to chunk (sub-hourly bars have IB duration limits)
+                max_dur = _BAR_SIZE_MAX_DURATION.get(bar_size, params.duration)
+                needs_chunking = _duration_exceeds(params.duration, max_dur)
+
+                if needs_chunking:
+                    all_data = await _chunked_historical(
+                        ib, contract, params.duration, bar_size,
+                        params.what_to_show, params.use_rth, max_dur
+                    )
+                else:
+                    bars = await ib.reqHistoricalDataAsync(
+                        contract,
+                        endDateTime="",
+                        durationStr=params.duration,
+                        barSizeSetting=bar_size,
+                        whatToShow=params.what_to_show,
+                        useRTH=params.use_rth,
+                        formatDate=1,
+                    )
+                    all_data = _bars_to_records(bars) if bars else []
+
+                if not all_data:
+                    errors.append(f"{symbol} {bar_size}: no data returned")
+                    continue
+
+                df = pd.DataFrame(all_data)
+                df["date"] = pd.to_datetime(df["date"], utc=True)
+                df = df.drop_duplicates(subset=["date"]).sort_values("date")
+                df = df.set_index("date")
+                df.to_parquet(str(filepath))
+
+                results.append({
+                    "symbol": symbol,
+                    "bar_size": bar_size,
+                    "bars": len(df),
+                    "range": f"{df.index[0]} → {df.index[-1]}",
+                    "file": str(filepath),
+                    "size_kb": round(filepath.stat().st_size / 1024, 1),
+                })
+
+                logger.info("Exported %s %s: %d bars → %s", symbol, bar_size, len(df), filepath)
+
+            except Exception as e:
+                errors.append(f"{symbol} {bar_size}: {e}")
+                logger.exception("Error exporting %s %s", symbol, bar_size)
+
+            # Pace to stay under IB rate limits
+            await asyncio.sleep(_HIST_PACE_SECONDS)
+
+    summary = {
+        "exported": len(results),
+        "errors": len(errors),
+        "output_dir": str(out_dir),
+        "files": results,
+    }
+    if errors:
+        summary["error_details"] = errors
+
+    return json.dumps(summary, indent=2, default=str)
+
+
+def _bars_to_records(bars) -> list:
+    """Convert IB BarData list to list of dicts."""
+    data = []
+    for bar in bars:
+        data.append({
+            "date": str(bar.date),
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": int(bar.volume) if bar.volume is not None and not math.isnan(bar.volume) else 0,
+            "average": bar.average if hasattr(bar, "average") and bar.average is not None and not math.isnan(bar.average) else None,
+            "barCount": bar.barCount if hasattr(bar, "barCount") and bar.barCount is not None and not math.isnan(bar.barCount) else None,
+        })
+    return data
+
+
+def _duration_exceeds(requested: str, max_allowed: str) -> bool:
+    """Check if the requested duration exceeds the max allowed for a bar size."""
+    def _to_seconds(d: str) -> int:
+        parts = d.strip().split()
+        if len(parts) != 2:
+            return 0
+        val, unit = int(parts[0]), parts[1].upper()
+        multipliers = {"S": 1, "D": 86400, "W": 604800, "M": 2592000, "Y": 31536000}
+        return val * multipliers.get(unit, 0)
+    return _to_seconds(requested) > _to_seconds(max_allowed)
+
+
+async def _chunked_historical(
+    ib, contract, total_duration: str, bar_size: str,
+    what_to_show: str, use_rth: bool, chunk_duration: str,
+) -> list:
+    """Pull historical data in chunks for sub-hourly bars that exceed IB duration limits.
+
+    Works backwards from now, pulling chunk_duration at a time, until we've covered
+    total_duration. Deduplicates and sorts by date.
+    """
+    from datetime import datetime, timedelta
+
+    def _dur_to_days(d: str) -> int:
+        parts = d.strip().split()
+        if len(parts) != 2:
+            return 30
+        val, unit = int(parts[0]), parts[1].upper()
+        multipliers = {"S": 1/86400, "D": 1, "W": 7, "M": 30, "Y": 365}
+        return int(val * multipliers.get(unit, 30))
+
+    total_days = _dur_to_days(total_duration)
+    chunk_days = _dur_to_days(chunk_duration)
+    if chunk_days < 1:
+        chunk_days = 1
+
+    all_records = []
+    end_dt = datetime.now()
+    remaining_days = total_days
+
+    while remaining_days > 0:
+        end_str = end_dt.strftime("%Y%m%d-%H:%M:%S")
+        try:
+            bars = await ib.reqHistoricalDataAsync(
+                contract,
+                endDateTime=end_str,
+                durationStr=chunk_duration,
+                barSizeSetting=bar_size,
+                whatToShow=what_to_show,
+                useRTH=use_rth,
+                formatDate=1,
+            )
+            if bars:
+                records = _bars_to_records(bars)
+                all_records.extend(records)
+                logger.info(
+                    "Chunk %s: %d bars (%s → %s)",
+                    end_str, len(records), records[0]["date"], records[-1]["date"]
+                )
+        except Exception as e:
+            logger.warning("Chunk %s failed: %s", end_str, e)
+
+        end_dt -= timedelta(days=chunk_days)
+        remaining_days -= chunk_days
+        await asyncio.sleep(_HIST_PACE_SECONDS)
+
+    # Deduplicate by date
+    seen = set()
+    deduped = []
+    for r in all_records:
+        if r["date"] not in seen:
+            seen.add(r["date"])
+            deduped.append(r)
+
+    return sorted(deduped, key=lambda x: x["date"])
 
 
 # === MARKET SCANNER ===
@@ -1325,7 +1689,7 @@ async def ib_open_orders(params: OpenOrdersInput) -> str:
     """List all currently open/pending orders.
 
     Returns details of all active orders including order type, status,
-    quantity, and prices.
+    quantity, and prices. Includes orders from ALL client IDs (API + TWS GUI).
 
     Args:
         params: Optional symbol filter.
@@ -1335,6 +1699,10 @@ async def ib_open_orders(params: OpenOrdersInput) -> str:
     """
     try:
         ib = await _get_ib()
+
+        # CRITICAL: reqAllOpenOrders pulls orders from ALL clients (including TWS GUI / client 0).
+        # Without this, openTrades() only shows orders from our clientId.
+        await ib.reqAllOpenOrdersAsync()
 
         trades = ib.openTrades()
         if not trades:
@@ -1429,6 +1797,7 @@ async def ib_prepare_order(params: PrepareOrderInput) -> str:
             "right": params.right,
             "tif": params.tif,
             "outside_rth": params.outside_rth,
+            "account": params.account,
             "con_id": contract.conId,
         }
 
@@ -1533,7 +1902,7 @@ async def ib_submit_order(params: SubmitOrderInput) -> str:
 
         order.tif = details["tif"]
         order.outsideRth = details["outside_rth"]
-        _set_order_account(order)
+        _set_order_account(order, target_account=details.get("account"))
 
         # Place the order
         ib = await _get_ib()
@@ -1584,6 +1953,9 @@ async def ib_cancel_order(params: CancelOrderInput) -> str:
     """
     try:
         ib = await _get_ib()
+
+        # Pull orders from all clients (including TWS GUI)
+        await ib.reqAllOpenOrdersAsync()
         trades = ib.openTrades()
 
         target = None
@@ -2186,6 +2558,8 @@ async def ib_cancel_all_orders(params: CancelAllOrdersInput) -> str:
     try:
         ib = await _get_ib()
 
+        # Pull orders from all clients (including TWS GUI)
+        await ib.reqAllOpenOrdersAsync()
         trades = ib.openTrades()
         if not trades:
             return "No open orders to cancel."
@@ -2305,7 +2679,361 @@ async def ib_positions_summary() -> str:
         return f"Error getting position summary: {e}"
 
 
+# ─── L2 (Market Depth) Capture ────────────────────────────────────────────────
+
+import threading
+from collections import defaultdict
+
+L2_DATA_DIR = Path(_config.get("l2_data_dir",
+    str(Path(__file__).parent.parent / "data" / "l2")))
+L2_CONFIG_FILE = Path(__file__).parent / "l2_capture_config.json"
+L2_FLUSH_INTERVAL = _config.get("l2_flush_interval", 5)  # seconds
+
+# Active captures: symbol -> {"contract": Contract, "buffer": list, "row_count": int, "started": datetime}
+_l2_captures: Dict[str, Dict[str, Any]] = {}
+_l2_flush_task: Optional[asyncio.Task] = None
+_l2_lock = threading.Lock()
+
+
+def _l2_on_tick(symbol: str, tick):
+    """Callback for market depth ticks. Buffers data in memory."""
+    with _l2_lock:
+        capture = _l2_captures.get(symbol)
+        if not capture:
+            return
+        capture["buffer"].append({
+            "timestamp": datetime.now(timezone.utc),
+            "side": "bid" if tick.side == 0 else "ask",
+            "level": tick.position,
+            "price": tick.price,
+            "size": tick.size,
+            "mm_id": getattr(tick, "marketMaker", 0) or 0,
+            "operation": tick.operation,  # 0=insert, 1=update, 2=delete
+        })
+
+
+async def _l2_flush_loop():
+    """Background loop that flushes L2 buffers to Parquet every N seconds."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        logger.error("pyarrow not installed — L2 capture disabled")
+        return
+
+    while True:
+        await asyncio.sleep(L2_FLUSH_INTERVAL)
+        try:
+            with _l2_lock:
+                symbols_to_flush = list(_l2_captures.keys())
+
+            for symbol in symbols_to_flush:
+                with _l2_lock:
+                    capture = _l2_captures.get(symbol)
+                    if not capture or not capture["buffer"]:
+                        continue
+                    rows = capture["buffer"]
+                    capture["buffer"] = []
+                    capture["row_count"] += len(rows)
+
+                # Write outside lock
+                import pandas as pd
+                df = pd.DataFrame(rows)
+
+                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                out_dir = L2_DATA_DIR / symbol
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{today}.parquet"
+
+                table = pa.Table.from_pandas(df)
+                if out_path.exists():
+                    existing = pq.read_table(out_path)
+                    table = pa.concat_tables([existing, table])
+                pq.write_table(table, out_path, compression="snappy")
+
+        except Exception as e:
+            logger.exception(f"L2 flush error: {e}")
+
+
+def _save_l2_config():
+    """Save active capture list for auto-resume on restart."""
+    with _l2_lock:
+        config = {}
+        for symbol, cap in _l2_captures.items():
+            config[symbol] = {
+                "sec_type": cap.get("sec_type", "FUT"),
+                "exchange": cap.get("exchange", "SMART"),
+                "depth": cap.get("depth", 5),
+            }
+    try:
+        with open(L2_CONFIG_FILE, "w") as f:
+            json.dump(config, f, indent=2)
+    except Exception as e:
+        logger.error(f"Failed to save L2 config: {e}")
+
+
+async def _load_and_resume_l2():
+    """Resume L2 captures from config file on server restart."""
+    if not L2_CONFIG_FILE.exists():
+        return
+    try:
+        with open(L2_CONFIG_FILE) as f:
+            config = json.load(f)
+        if config:
+            symbols = list(config.keys())
+            first_entry = next(iter(config.values()))
+            logger.info(f"Auto-resuming L2 capture for {symbols}")
+            # Use the stored params from first entry as defaults
+            for sym, params in config.items():
+                try:
+                    await _start_single_l2(sym, params.get("depth", 5),
+                                           params.get("sec_type", "FUT"),
+                                           params.get("exchange", "SMART"))
+                except Exception as e:
+                    logger.error(f"Failed to resume L2 for {sym}: {e}")
+    except Exception as e:
+        logger.error(f"Failed to load L2 config: {e}")
+
+
+async def _start_single_l2(symbol: str, depth: int, sec_type: str, exchange: str):
+    """Start L2 capture for a single symbol."""
+    global _l2_flush_task
+    ib = await _get_ib()
+
+    contract = Future(symbol=symbol, exchange=exchange) if sec_type == "FUT" else \
+               Stock(symbol=symbol, exchange=exchange, currency="USD")
+
+    if sec_type == "FUT":
+        contract = await _resolve_front_month(ib, contract)
+
+    # Request market depth
+    ticker = ib.reqMktDepth(contract, numRows=depth)
+
+    # Register callbacks
+    def on_update(ticker, *args):
+        # Process all current depth rows
+        pass
+
+    # Use a simpler approach: poll depth on timer via the ticker object
+    # ib_insync stores depth in ticker.domBids / ticker.domAsks
+    # We'll capture snapshots in the flush loop instead of per-tick callbacks
+
+    with _l2_lock:
+        _l2_captures[symbol] = {
+            "contract": contract,
+            "ticker": ticker,
+            "buffer": [],
+            "row_count": 0,
+            "depth": depth,
+            "sec_type": sec_type,
+            "exchange": exchange,
+            "started": datetime.now(timezone.utc),
+        }
+
+    # Start flush loop if not running
+    if _l2_flush_task is None or _l2_flush_task.done():
+        _l2_flush_task = asyncio.create_task(_l2_depth_capture_loop())
+
+    logger.info(f"Started L2 capture for {symbol} ({contract.localSymbol}), depth={depth}")
+
+
+async def _l2_depth_capture_loop():
+    """Capture L2 depth snapshots from ticker objects at regular intervals."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import pandas as pd
+    except ImportError:
+        logger.error("pyarrow/pandas not installed — L2 capture disabled")
+        return
+
+    while True:
+        await asyncio.sleep(L2_FLUSH_INTERVAL)
+        try:
+            with _l2_lock:
+                symbols = list(_l2_captures.keys())
+
+            for symbol in symbols:
+                with _l2_lock:
+                    capture = _l2_captures.get(symbol)
+                    if not capture:
+                        continue
+                    ticker = capture["ticker"]
+
+                now = datetime.now(timezone.utc)
+                rows = []
+
+                # Capture current depth book state
+                for level, dom in enumerate(ticker.domBids or []):
+                    rows.append({
+                        "timestamp": now,
+                        "side": "bid",
+                        "level": level,
+                        "price": dom.price,
+                        "size": dom.size,
+                        "mm_id": getattr(dom, "marketMaker", 0) or 0,
+                        "operation": 1,  # snapshot = update
+                    })
+                for level, dom in enumerate(ticker.domAsks or []):
+                    rows.append({
+                        "timestamp": now,
+                        "side": "ask",
+                        "level": level,
+                        "price": dom.price,
+                        "size": dom.size,
+                        "mm_id": getattr(dom, "marketMaker", 0) or 0,
+                        "operation": 1,
+                    })
+
+                if not rows:
+                    continue
+
+                with _l2_lock:
+                    capture["row_count"] += len(rows)
+
+                # Write to Parquet
+                df = pd.DataFrame(rows)
+                today = now.strftime("%Y-%m-%d")
+                out_dir = L2_DATA_DIR / symbol
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{today}.parquet"
+
+                table = pa.Table.from_pandas(df)
+                if out_path.exists():
+                    existing = pq.read_table(out_path)
+                    table = pa.concat_tables([existing, table])
+                pq.write_table(table, out_path, compression="snappy")
+
+        except Exception as e:
+            logger.exception(f"L2 depth capture error: {e}")
+
+
+@mcp.tool()
+async def ib_start_l2_capture(
+    symbols: List[str],
+    depth: int = 5,
+    sec_type: str = "FUT",
+    exchange: str = "SMART",
+) -> str:
+    """Start Level 2 (market depth) capture for specified symbols.
+
+    Captures order book depth snapshots at regular intervals and writes to Parquet files.
+    Uses the existing TWS connection — no additional client ID needed.
+
+    Args:
+        symbols: List of symbols to capture (e.g. ["CL", "ES", "GC"])
+        depth: Number of price levels to capture (default 5)
+        sec_type: Security type — FUT, STK (default FUT)
+        exchange: Exchange — NYMEX, COMEX, CME, SMART (default SMART)
+
+    Returns:
+        Status of capture subscriptions.
+    """
+    try:
+        results = []
+        for symbol in symbols:
+            if symbol in _l2_captures:
+                results.append(f"⚠️ {symbol}: already capturing")
+                continue
+            try:
+                await _start_single_l2(symbol, depth, sec_type, exchange)
+                results.append(f"✅ {symbol}: capture started (depth={depth})")
+            except Exception as e:
+                results.append(f"❌ {symbol}: {e}")
+
+        _save_l2_config()
+        return f"**L2 Capture Status**\n" + "\n".join(results) + \
+               f"\n\nData dir: {L2_DATA_DIR}\nFlush interval: {L2_FLUSH_INTERVAL}s"
+    except Exception as e:
+        return f"Error starting L2 capture: {e}"
+
+
+@mcp.tool()
+async def ib_stop_l2_capture(
+    symbols: Optional[List[str]] = None,
+) -> str:
+    """Stop Level 2 capture for specified symbols (or all if none specified).
+
+    Args:
+        symbols: Symbols to stop. None = stop all.
+
+    Returns:
+        Summary of stopped captures.
+    """
+    try:
+        ib = await _get_ib()
+        with _l2_lock:
+            to_stop = symbols or list(_l2_captures.keys())
+
+        results = []
+        for symbol in to_stop:
+            with _l2_lock:
+                capture = _l2_captures.pop(symbol, None)
+            if not capture:
+                results.append(f"⚠️ {symbol}: not capturing")
+                continue
+
+            # Cancel market depth subscription
+            try:
+                ib.cancelMktDepth(capture["contract"])
+            except Exception:
+                pass
+
+            duration = datetime.now(timezone.utc) - capture["started"]
+            results.append(
+                f"🛑 {symbol}: stopped | {capture['row_count']:,} rows captured | "
+                f"duration: {duration}"
+            )
+
+        _save_l2_config()
+        return "**L2 Capture Stopped**\n" + "\n".join(results)
+    except Exception as e:
+        return f"Error stopping L2 capture: {e}"
+
+
+@mcp.tool()
+async def ib_l2_status() -> str:
+    """Show status of active L2 (market depth) captures.
+
+    Returns:
+        Active captures with row counts, file sizes, and uptime.
+    """
+    try:
+        with _l2_lock:
+            if not _l2_captures:
+                return "No active L2 captures.\nUse `ib_start_l2_capture` to begin."
+
+            lines = ["**Active L2 Captures**\n"]
+            for symbol, cap in _l2_captures.items():
+                contract = cap["contract"]
+                duration = datetime.now(timezone.utc) - cap["started"]
+                buffered = len(cap["buffer"])
+
+                # Check file sizes
+                sym_dir = L2_DATA_DIR / symbol
+                total_size = 0
+                file_count = 0
+                if sym_dir.exists():
+                    for f in sym_dir.glob("*.parquet"):
+                        total_size += f.stat().st_size
+                        file_count += 1
+
+                lines.append(
+                    f"**{symbol}** ({contract.localSymbol})\n"
+                    f"  Depth: {cap['depth']} levels | Exchange: {cap['exchange']}\n"
+                    f"  Rows captured: {cap['row_count']:,} | Buffered: {buffered}\n"
+                    f"  Files: {file_count} | Total size: {total_size / 1024:.1f} KB\n"
+                    f"  Uptime: {duration}\n"
+                )
+
+        return "\n".join(lines) + f"\nData dir: {L2_DATA_DIR}"
+    except Exception as e:
+        return f"Error getting L2 status: {e}"
+
+
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    mcp.run()
+    import sys
+    transport = sys.argv[1] if len(sys.argv) > 1 else "sse"
+    mcp.run(transport=transport)

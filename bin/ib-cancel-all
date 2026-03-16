@@ -2,6 +2,7 @@
 """Cancel ALL open orders. Requires --confirm flag."""
 
 import sys, os, argparse
+print("WARNING: This script connects directly to TWS. Use 'mcp-query ib_cancel_all_orders' instead.", file=sys.stderr)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ib_connect import connect, get_all_open_orders, audit
 

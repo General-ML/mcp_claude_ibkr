@@ -2,6 +2,7 @@
 """List available expiries for a futures symbol — helps pick front/back months for spreads."""
 
 import sys, os, argparse
+print("WARNING: This script connects directly to TWS. Use 'mcp-query ib_contract_details' instead.", file=sys.stderr)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ib_connect import connect, CONTRACTS
 from ib_connect import Future

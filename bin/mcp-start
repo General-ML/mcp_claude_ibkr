@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+systemctl --user daemon-reload
+systemctl --user start ibkr-mcp
+echo "✅ IBKR MCP server started"
+systemctl --user status ibkr-mcp --no-pager

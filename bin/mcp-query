@@ -1,0 +1,80 @@
+#!/usr/bin/env -S /home/jim_ramtank_com/.openclaw/workspace-research/mcp_claude_ibkr/venv/bin/python
+"""MCP client wrapper — call any tool on the IBKR MCP server via SSE.
+
+Usage:
+    mcp-query <tool_name> [json_params]
+
+Examples:
+    mcp-query ib_positions '{}'
+    mcp-query ib_market_data '{"symbols": ["MCL"], "sec_type": "FUT"}'
+    mcp-query ib_account_summary
+"""
+import asyncio
+import json
+import sys
+import os
+
+from mcp.client.sse import sse_client
+from mcp import ClientSession
+
+MCP_URL = os.environ.get("MCP_URL", "http://127.0.0.1:8000/sse")
+TIMEOUT = int(os.environ.get("MCP_TIMEOUT", "30"))
+
+
+async def call_tool(tool_name: str, params: dict) -> tuple[str, bool]:
+    async with sse_client(url=MCP_URL) as streams:
+        async with ClientSession(*streams) as session:
+            await session.initialize()
+            result = await session.call_tool(tool_name, params)
+
+    # Extract text from result content blocks
+    parts = []
+    for block in result.content:
+        if hasattr(block, "text"):
+            parts.append(block.text)
+        else:
+            parts.append(str(block))
+    return "\n".join(parts), bool(result.isError)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0)
+
+    tool_name = sys.argv[1]
+    raw = None
+    if len(sys.argv) >= 3:
+        try:
+            raw = json.loads(sys.argv[2])
+        except json.JSONDecodeError as e:
+            print(f"Error: invalid JSON params — {e}", file=sys.stderr)
+            sys.exit(1)
+
+    # All parameterized IBKR tools expect {"params": {...}}.
+    # Wrap automatically when the user provides a flat dict.
+    if raw is not None and isinstance(raw, dict) and "params" not in raw:
+        params = {"params": raw}
+    elif raw is not None:
+        params = raw
+    else:
+        params = {"params": {}}
+
+    try:
+        text, is_error = asyncio.run(asyncio.wait_for(call_tool(tool_name, params), timeout=TIMEOUT))
+        if is_error:
+            print(text, file=sys.stderr)
+            sys.exit(1)
+        print(text)
+    except asyncio.TimeoutError:
+        print(f"Error: timed out after {TIMEOUT}s", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

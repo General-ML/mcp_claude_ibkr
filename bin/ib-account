@@ -2,6 +2,7 @@
 """Show account summary — NLV, cash, margin, buying power."""
 
 import sys, os
+print("WARNING: This script connects directly to TWS. Use bin/mcp-account instead.", file=sys.stderr)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ib_connect import connect, get_account, BLOCKED_ACCOUNTS
 

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Show IBKR execution/fill history via MCP server
+# Usage: mcp-fills [since_days]
+# Examples:
+#   mcp-fills        # today's fills
+#   mcp-fills 3      # last 3 days
+set -euo pipefail
+
+DAYS="${1:-1}"
+exec "$(dirname "$0")/mcp-query" ib_executions "{\"since_days\": $DAYS}"

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Ultra-fast status: position + P&L + orders via MCP
+set -euo pipefail
+BIN="$(dirname "$0")"
+TMP=$(mktemp -d)
+
+# Parallel fetch via MCP
+"$BIN/mcp-query" ib_positions_summary > "$TMP/pos" 2>/dev/null &
+"$BIN/mcp-query" ib_account_summary > "$TMP/acct" 2>/dev/null &
+"$BIN/mcp-query" ib_open_orders > "$TMP/orders" 2>/dev/null &
+wait
+
+NLV=$(grep -A20 'U21035911' "$TMP/acct" | grep 'NetLiquidation' | head -1 | grep -oP '[\d,]+\.\d+' | head -1 || echo "?")
+UPL=$(grep -A20 'U21035911' "$TMP/acct" | grep 'UnrealizedPnL:' | head -1 | grep -oP '[-\d,]+\.\d+' | head -1 || echo "?")
+MCL_LINE=$(grep 'FUT 20260319' "$TMP/pos" | head -1 || echo "")
+MCL_POS=$(echo "$MCL_LINE" | grep -oP '\*\*[+-]?\d+\*\*' | tr -d '*' || echo "0")
+MCL_AVG=$(echo "$MCL_LINE" | grep -oP 'avg [\d,]+\.\d+' | grep -oP '[\d,]+\.\d+' || echo "?")
+NUM_ORDERS=$(grep -c '## Order' "$TMP/orders" 2>/dev/null || echo "0")
+
+echo "MCL: ${MCL_POS:-0} @ avg ${MCL_AVG:-?} | UPnL: \$${UPL} | NLV: \$${NLV} | Orders: ${NUM_ORDERS}"
+rm -rf "$TMP"
